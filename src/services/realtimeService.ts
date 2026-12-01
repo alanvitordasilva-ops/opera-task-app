@@ -11,8 +11,10 @@
 
 import { SupabaseService } from './supabaseService.ts';
 import { StorageService, isServerApiAvailable, setServerApiAvailable } from './storage.ts';
+import { SyncConflictEvent } from '../types/index.ts';
 import {
   mergeTaskLists,
+  mergeTaskRecord,
   getDeletedTaskIds,
   markTaskDeleted,
   getDeletedProjectIds,
@@ -20,6 +22,7 @@ import {
   getDeletedWorkspaceIds,
   markWorkspaceDeleted,
   mergeProjectColumns,
+  mergeActivityLists,
 } from '../utils/helpers.ts';
 
 export type SyncEntity =
@@ -51,6 +54,7 @@ export interface SyncMessage<T = any> {
 
 type EntityListener<T = any> = (data: T, meta?: SyncMessage['actionMeta']) => void;
 type ConnectionStatusListener = (status: 'connected' | 'reconnecting' | 'offline') => void;
+type ConflictListener = (event: SyncConflictEvent) => void;
 
 const ENTITY_TO_STORAGE_KEY: Record<SyncEntity, string> = {
   users: 'operatask_clean_v1_users',
@@ -79,6 +83,7 @@ class RealtimeServiceImpl {
   private broadcastChannel: BroadcastChannel | null = null;
   private listeners: Map<SyncEntity, Set<EntityListener>> = new Map();
   private statusListeners: Set<ConnectionStatusListener> = new Set();
+  private conflictListeners: Set<ConflictListener> = new Set();
   private reconnectAttempts = 0;
   private reconnectTimer: any = null;
   private pingTimer: any = null;
@@ -93,10 +98,14 @@ class RealtimeServiceImpl {
   private lastResyncAt = 0;
   private connectionStatus: 'connected' | 'reconnecting' | 'offline' = 'offline';
   private supabaseChannel: any = null;
+  private supabaseChannelName: string | null = null;
   private isSupabaseSubscribed = false;
   private supabaseReconnectTimer: any = null;
+  private activeWorkspaceId: string | null = null;
+  private activeProjectId: string | null = null;
   private pendingWsBroadcasts: Map<SyncEntity, SyncMessage> = new Map();
   private isInitialized = false;
+  private lifecycleCleanups: Array<() => void> = [];
 
   constructor() {
     this.clientId = `client_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
@@ -116,9 +125,108 @@ class RealtimeServiceImpl {
     }
   }
 
+  public onConflict(callback: ConflictListener): () => void {
+    this.conflictListeners.add(callback);
+    return () => {
+      this.conflictListeners.delete(callback);
+    };
+  }
+
+  public emitConflict(event: SyncConflictEvent) {
+    this.conflictListeners.forEach((fn) => {
+      try {
+        fn(event);
+      } catch (e) {
+        console.warn('[RealtimeService] Erro no listener de conflito:', e);
+      }
+    });
+  }
+
+  public notifyLocalEntityUpdate<T = any>(
+    entity: SyncEntity,
+    data: T,
+    meta?: SyncMessage['actionMeta']
+  ) {
+    this.notifyEntityListeners(entity, data, meta);
+  }
+
+  /**
+   * Define o workspace e quadro (board) ativos no momento para filtrar estritamente
+   * as subscrições Realtime (`workspace_id=eq.<id>` / `project_id=eq.<id>`),
+   * removendo obrigatoriamente o canal anterior via `supabase.removeChannel`.
+   */
+  public setActiveScope(workspaceId: string | null, projectId?: string | null) {
+    const normWs = workspaceId && workspaceId.trim() ? workspaceId.trim() : null;
+    const normProj = projectId && projectId !== 'all' && projectId.trim() ? projectId.trim() : null;
+
+    const scopeChanged =
+      this.activeWorkspaceId !== normWs || this.activeProjectId !== normProj;
+
+    this.activeWorkspaceId = normWs;
+    this.activeProjectId = normProj;
+
+    if (!normWs) {
+      this.cleanupSupabaseChannel();
+      return;
+    }
+
+    if (SupabaseService.isConfigured()) {
+      const channelHealthy = this.isSupabaseChannelHealthy();
+      if (scopeChanged || !channelHealthy) {
+        this.setupSupabaseRealtime();
+      }
+    }
+  }
+
+  public getActiveScope(): { workspaceId: string | null; projectId: string | null } {
+    return {
+      workspaceId: this.activeWorkspaceId,
+      projectId: this.activeProjectId,
+    };
+  }
+
+  private isSupabaseChannelHealthy(): boolean {
+    if (!this.supabaseChannel || !this.isSupabaseSubscribed) return false;
+    const state = String(this.supabaseChannel.state || '').toLowerCase();
+    if (state && state !== 'joined' && state !== 'joining') {
+      return false;
+    }
+    return true;
+  }
+
+  public cleanupSupabaseChannel() {
+    if (this.supabaseReconnectTimer) {
+      clearTimeout(this.supabaseReconnectTimer);
+      this.supabaseReconnectTimer = null;
+    }
+    if (this.supabaseChannel) {
+      const ch = this.supabaseChannel;
+      this.supabaseChannel = null;
+      this.supabaseChannelName = null;
+      this.isSupabaseSubscribed = false;
+      try {
+        const client = SupabaseService.getClient();
+        if (client) {
+          client.removeChannel(ch);
+        } else if (typeof ch.unsubscribe === 'function') {
+          ch.unsubscribe();
+        }
+      } catch (e) {
+        console.warn('[RealtimeService] Aviso ao remover canal Supabase:', e);
+      }
+    }
+  }
+
   public init() {
     if (this.isInitialized || typeof window === 'undefined') return;
     this.isInitialized = true;
+
+    // Define escopo inicial a partir do workspace salvo
+    if (!this.activeWorkspaceId) {
+      try {
+        this.activeWorkspaceId = StorageService.getCurrentWorkspace()?.id || null;
+      } catch {}
+    }
 
     // 1. Canal local BroadcastChannel (cross-tab / cross-window instantâneo)
     this.setupBroadcastChannel();
@@ -129,34 +237,96 @@ class RealtimeServiceImpl {
     // 3. Fallback de evento de storage (outras abas no mesmo navegador)
     this.setupStorageListener();
 
-    // 4. Canal Supabase Realtime (Android, iOS, Web e Desktop) se configurado
+    // 4. Canal Supabase Realtime filtrado pelo workspace/board ativo
     this.setupSupabaseRealtime();
 
     // 5. Carregar estado compartilhado autoritativo imediatamente
     this.fetchServerState(true);
 
-    // 6. Polling adaptativo leve (?since=<version>) garantindo 100% de convergência em Android, iOS, Web e Desktop
+    // 6. Polling adaptativo leve (?since=<version>) garantindo convergência em redes móveis
     this.startAdaptivePolling();
 
-    // 7. Resincronização automática ao focar, voltar do background (Android/iOS), bfcache (iOS Safari) ou reconectar rede
-    window.addEventListener('focus', () => {
-      this.resyncOnActive();
-    });
-    document.addEventListener('visibilitychange', () => {
+    // 7. Ouvintes de ciclo de vida (Web, PWA, iOS Safari, Android e Mobile WebView/AppState)
+    const onFocus = () => this.resyncOnActive();
+    const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         this.resyncOnActive();
       }
-    });
-    window.addEventListener('pageshow', () => {
-      this.resyncOnActive();
-    });
-    window.addEventListener('online', () => {
+    };
+    const onPageShow = () => this.resyncOnActive();
+    const onOnline = () => {
       setServerApiAvailable(true);
       this.resyncOnActive(true);
-    });
-    window.addEventListener('offline', () => {
+    };
+    const onOffline = () => {
       this.setStatus('offline');
+    };
+    const onMobileResume = () => this.resyncOnActive(true);
+
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    document.addEventListener('resume', onMobileResume);
+
+    this.lifecycleCleanups.push(
+      () => window.removeEventListener('focus', onFocus),
+      () => document.removeEventListener('visibilitychange', onVisibilityChange),
+      () => window.removeEventListener('pageshow', onPageShow),
+      () => window.removeEventListener('online', onOnline),
+      () => window.removeEventListener('offline', onOffline),
+      () => document.removeEventListener('resume', onMobileResume)
+    );
+
+    // Suporte nativo ao AppState em wrappers mobile (Capacitor iOS/Android) sem exigir dependência extra
+    try {
+      const capApp = (window as any)?.Capacitor?.Plugins?.App;
+      if (capApp && typeof capApp.addListener === 'function') {
+        const handlePromise = capApp.addListener('appStateChange', (state: { isActive?: boolean }) => {
+          if (state?.isActive) {
+            this.resyncOnActive(true);
+          }
+        });
+        this.lifecycleCleanups.push(() => {
+          Promise.resolve(handlePromise)
+            .then((h: any) => h?.remove?.())
+            .catch(() => {});
+        });
+      }
+    } catch {}
+  }
+
+  public destroy() {
+    this.cleanupSupabaseChannel();
+    this.stopHeartbeat();
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {}
+      this.ws = null;
+    }
+    if (this.broadcastChannel) {
+      try {
+        this.broadcastChannel.close();
+      } catch {}
+      this.broadcastChannel = null;
+    }
+    this.lifecycleCleanups.forEach((fn) => {
+      try {
+        fn();
+      } catch {}
     });
+    this.lifecycleCleanups = [];
+    this.isInitialized = false;
   }
 
   private startAdaptivePolling() {
@@ -191,16 +361,18 @@ class RealtimeServiceImpl {
   private async pullSupabaseEntities() {
     if (!SupabaseService.isConfigured()) return;
     try {
+      const curWsId = this.activeWorkspaceId || StorageService.getCurrentWorkspace()?.id;
+      const curProjId = this.activeProjectId || undefined;
+
       const wsRes = await StorageService.fetchWorkspacesCloud();
       if (wsRes.success && Array.isArray(wsRes.workspaces) && wsRes.workspaces.length > 0) {
         this.notifyEntityListeners('workspaces', wsRes.workspaces, { action: 'cloud_resync' });
       }
 
-      const curWsId = StorageService.getCurrentWorkspace()?.id;
       if (curWsId) {
         const [projRes, taskRes] = await Promise.all([
           StorageService.fetchProjectsCloud(curWsId),
-          StorageService.fetchTasksCloud(curWsId),
+          StorageService.fetchTasksCloud(curWsId, curProjId),
         ]);
         if (projRes.success && Array.isArray(projRes.projects)) {
           this.notifyEntityListeners('projects', projRes.projects, { action: 'cloud_resync' });
@@ -250,12 +422,12 @@ class RealtimeServiceImpl {
         }
       }
 
-      // 2. Reconecta canal Supabase Realtime caso tenha caído em segundo plano
-      if (SupabaseService.isConfigured() && !this.isSupabaseSubscribed) {
+      // 2. Verifica estado real do canal Supabase Realtime e reconecta se caiu em segundo plano
+      if (SupabaseService.isConfigured() && (!this.isSupabaseChannelHealthy() || force)) {
         this.setupSupabaseRealtime();
       }
 
-      // 3. Re-sincroniza estado completo do servidor HTTP (cache: no-store) e Supabase
+      // 3. Ressincronização silenciosa do quadro/workspace ativo no servidor e Supabase
       await Promise.all([
         this.fetchServerState(true),
         SupabaseService.isConfigured() ? this.pullSupabaseEntities() : Promise.resolve(),
@@ -452,28 +624,30 @@ class RealtimeServiceImpl {
   }
 
   // ==========================================
-  // TIER 3: Supabase Realtime (Multiplataforma: Android, iOS, Computador)
+  // TIER 3: Supabase Realtime Filtrado por Workspace / Board (Android, iOS, Web e Desktop)
   // ==========================================
   public setupSupabaseRealtime() {
     try {
       const client = SupabaseService.getClient();
       if (!client) return;
 
-      if (this.supabaseReconnectTimer) {
-        clearTimeout(this.supabaseReconnectTimer);
-        this.supabaseReconnectTimer = null;
-      }
+      // Limpeza obrigatória de qualquer canal anterior via removeChannel antes de abrir novo canal
+      this.cleanupSupabaseChannel();
 
-      if (this.supabaseChannel) {
-        try {
-          client.removeChannel(this.supabaseChannel);
-        } catch {}
-        this.supabaseChannel = null;
-        this.isSupabaseSubscribed = false;
-      }
+      const wsId = this.activeWorkspaceId || StorageService.getCurrentWorkspace()?.id || null;
+      const projId = this.activeProjectId && this.activeProjectId !== 'all' ? this.activeProjectId : null;
+
+      // Se ainda não há workspace ativo definido, aguarda setActiveScope
+      if (!wsId) return;
+
+      // Filtro estrito para cards/tasks: board ativo (project_id) ou workspace ativo (workspace_id)
+      const cardFilter = projId ? `project_id=eq.${projId}` : `workspace_id=eq.${wsId}`;
+      const channelName = projId
+        ? `operatask-ws-${wsId}-board-${projId}`
+        : `operatask-ws-${wsId}`;
 
       const channel = client
-        .channel('operatask-live-sync', {
+        .channel(channelName, {
           config: {
             broadcast: { ack: false, self: false },
           },
@@ -483,72 +657,69 @@ class RealtimeServiceImpl {
             this.handleIncomingMessage(eventData.payload, 'broadcast');
           }
         })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'cards' }, (payload: any) => {
-          this.handleSupabaseDbChange(payload);
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'tasks' }, (payload: any) => {
-          this.handleSupabaseDbChange(payload);
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'workspaces' }, async (payload: any) => {
-          if (payload?.eventType === 'DELETE' && payload?.old?.id) {
-            markWorkspaceDeleted(String(payload.old.id));
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'cards', filter: cardFilter },
+          (payload: any) => {
+            this.handleSupabaseDbChange(payload);
           }
-          if (SupabaseService.isConfigured()) {
-            const cloudRes = await StorageService.fetchWorkspacesCloud();
-            if (cloudRes.success && Array.isArray(cloudRes.workspaces) && cloudRes.workspaces.length > 0) {
-              this.notifyEntityListeners('workspaces', cloudRes.workspaces, {
-                action: payload?.eventType === 'DELETE' ? 'delete_workspace' : 'update_workspace',
-                targetId: payload?.old?.id || payload?.new?.id,
-              });
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'tasks', filter: cardFilter },
+          (payload: any) => {
+            this.handleSupabaseDbChange(payload);
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'projects', filter: `workspace_id=eq.${wsId}` },
+          (payload: any) => {
+            this.handleSupabaseProjectChange(payload);
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'workspaces', filter: `id=eq.${wsId}` },
+          async (payload: any) => {
+            if (payload?.eventType === 'DELETE' && payload?.old?.id) {
+              markWorkspaceDeleted(String(payload.old.id));
+            }
+            if (SupabaseService.isConfigured()) {
+              const cloudRes = await StorageService.fetchWorkspacesCloud();
+              if (cloudRes.success && Array.isArray(cloudRes.workspaces) && cloudRes.workspaces.length > 0) {
+                this.notifyEntityListeners('workspaces', cloudRes.workspaces, {
+                  action: payload?.eventType === 'DELETE' ? 'delete_workspace' : 'update_workspace',
+                  targetId: payload?.old?.id || payload?.new?.id,
+                });
+              }
             }
           }
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'workspace_members' }, async () => {
-          if (SupabaseService.isConfigured()) {
-            const cloudRes = await StorageService.fetchWorkspacesCloud();
-            if (cloudRes.success && Array.isArray(cloudRes.workspaces) && cloudRes.workspaces.length > 0) {
-              this.notifyEntityListeners('workspaces', cloudRes.workspaces, {
-                action: 'sync_user_workspaces',
-              });
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'workspace_members', filter: `workspace_id=eq.${wsId}` },
+          async () => {
+            if (SupabaseService.isConfigured()) {
+              const cloudRes = await StorageService.fetchWorkspacesCloud();
+              if (cloudRes.success && Array.isArray(cloudRes.workspaces) && cloudRes.workspaces.length > 0) {
+                this.notifyEntityListeners('workspaces', cloudRes.workspaces, {
+                  action: 'sync_user_workspaces',
+                });
+              }
             }
           }
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'tenants' }, async () => {
-          if (SupabaseService.isConfigured()) {
-            const cloudRes = await StorageService.fetchClientsCloud();
-            if (cloudRes.success && Array.isArray(cloudRes.clients)) {
-              this.notifyEntityListeners('clients', cloudRes.clients, {
-                action: 'supabase_tenants_changed',
-              });
-            }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'profiles' },
+          (payload: any) => {
+            this.handleSupabaseProfileChange(payload);
           }
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'projects' }, async (payload: any) => {
-          if (payload?.eventType === 'DELETE' && payload?.old?.id) {
-            markProjectDeleted(String(payload.old.id));
-          }
-          if (SupabaseService.isConfigured()) {
-            const currentWs = StorageService.getCurrentWorkspace();
-            const cloudRes = await StorageService.fetchProjectsCloud(currentWs?.id);
-            if (cloudRes.success && Array.isArray(cloudRes.projects)) {
-              this.notifyEntityListeners('projects', cloudRes.projects, {
-                action: payload?.eventType === 'DELETE' ? 'delete_project' : 'update_project',
-                targetId: payload?.old?.id || payload?.new?.id,
-              });
-            }
-          }
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, async () => {
-          if (SupabaseService.isConfigured()) {
-            const freshUsers = await StorageService.fetchRegisteredUsersCloud();
-            if (Array.isArray(freshUsers) && freshUsers.length > 0) {
-              this.notifyEntityListeners('users', freshUsers, {
-                action: 'supabase_profiles_changed',
-              });
-            }
-          }
-        })
+        )
         .subscribe((status: string) => {
+          // Ignora callbacks de canais já substituídos
+          if (this.supabaseChannel !== channel) return;
           if (status === 'SUBSCRIBED') {
             this.isSupabaseSubscribed = true;
             this.setStatus('connected');
@@ -557,42 +728,162 @@ class RealtimeServiceImpl {
             if (!this.supabaseReconnectTimer && SupabaseService.isConfigured()) {
               this.supabaseReconnectTimer = setTimeout(() => {
                 this.supabaseReconnectTimer = null;
-                this.setupSupabaseRealtime();
-              }, 5000);
+                if (this.activeWorkspaceId) {
+                  this.setupSupabaseRealtime();
+                }
+              }, 4000);
             }
           }
         });
 
       this.supabaseChannel = channel;
+      this.supabaseChannelName = channelName;
     } catch (e) {
       console.warn('Erro ao conectar Supabase Realtime:', e);
     }
   }
 
+  /**
+   * Atualização idempotente de cards/tarefas a partir de eventos INSERT/UPDATE/DELETE do Supabase.
+   * Verifica estritamente pelo `id` para jamais duplicar cartões e preserva mesclagem por timestamp.
+   */
   private handleSupabaseDbChange(payload: any) {
     try {
-      const eventType = payload.eventType; // INSERT, UPDATE, DELETE
-      const rowData = payload.new || payload.old;
-      if (!rowData) return;
+      const eventType = String(payload?.eventType || '').toUpperCase(); // INSERT, UPDATE, DELETE
+      const rowData = eventType === 'DELETE' ? payload?.old : payload?.new || payload?.old;
+      if (!rowData || !rowData.id) return;
 
+      const rowId = String(rowData.id);
       const currentTasks: any[] = StorageService.getTasks();
-      const mapped = SupabaseService.mapRowToTask(rowData);
 
       let nextTasks: any[];
       if (eventType === 'DELETE') {
-        markTaskDeleted(mapped.id);
-        nextTasks = currentTasks.filter((t: any) => t.id !== mapped.id);
+        markTaskDeleted(rowId);
+        nextTasks = currentTasks.filter((t: any) => t && t.id !== rowId);
       } else {
         const deletedIds = getDeletedTaskIds();
-        if (deletedIds.includes(mapped.id)) return;
-        nextTasks = mergeTaskLists(currentTasks, [mapped], deletedIds);
+        if (deletedIds.includes(rowId)) return;
+
+        const mapped = SupabaseService.mapRowToTask(rowData);
+        const existingIdx = currentTasks.findIndex((t: any) => t && t.id === mapped.id);
+
+        if (existingIdx !== -1) {
+          // UPDATE ou INSERT idempotente (já existe localmente): atualiza no lugar sem duplicar
+          const merged = mergeTaskRecord(currentTasks[existingIdx], mapped);
+          nextTasks = currentTasks.map((t: any, idx: number) => (idx === existingIdx ? merged : t));
+        } else {
+          // INSERT de novo card remoto: adiciona uma única vez
+          nextTasks = [mapped, ...currentTasks];
+        }
       }
+
       this.notifyEntityListeners('tasks', nextTasks, {
-        action: `supabase_${eventType.toLowerCase()}`,
-        targetId: mapped.id,
+        action: eventType === 'DELETE' ? 'delete_task' : `supabase_${eventType.toLowerCase()}`,
+        targetId: rowId,
       });
     } catch (e) {
-      console.warn('Erro ao processar alteração postgres_changes:', e);
+      console.warn('Erro ao processar alteração postgres_changes (tasks/cards):', e);
+    }
+  }
+
+  /**
+   * Atualização idempotente de projetos/quadros a partir de eventos INSERT/UPDATE/DELETE do Supabase.
+   * Nunca duplica quadros ou colunas e aplica imediatamente sem refetch desnecessário.
+   */
+  private handleSupabaseProjectChange(payload: any) {
+    try {
+      const eventType = String(payload?.eventType || '').toUpperCase();
+      const rowData = eventType === 'DELETE' ? payload?.old : payload?.new || payload?.old;
+      if (!rowData || !rowData.id) return;
+
+      const projId = String(rowData.id);
+      const currentProjects: any[] = StorageService.getProjects();
+
+      let nextProjects: any[];
+      if (eventType === 'DELETE') {
+        markProjectDeleted(projId);
+        nextProjects = currentProjects.filter((p: any) => p && p.id !== projId);
+      } else {
+        const deletedProjIds = getDeletedProjectIds();
+        if (deletedProjIds.includes(projId)) return;
+
+        const mapped = SupabaseService.mapRowToProject(rowData);
+        const existingIdx = currentProjects.findIndex((p: any) => p && p.id === mapped.id);
+        if (existingIdx !== -1) {
+          nextProjects = currentProjects.map((p: any, idx: number) =>
+            idx === existingIdx ? { ...p, ...mapped } : p
+          );
+        } else {
+          nextProjects = [...currentProjects, mapped];
+        }
+      }
+
+      this.notifyEntityListeners('projects', nextProjects, {
+        action: eventType === 'DELETE' ? 'delete_project' : 'update_project',
+        targetId: projId,
+      });
+    } catch (e) {
+      console.warn('Erro ao processar alteração postgres_changes (projects):', e);
+    }
+  }
+
+  /**
+   * Atualização idempotente de perfis de usuário pelo `id`.
+   */
+  private handleSupabaseProfileChange(payload: any) {
+    try {
+      const eventType = String(payload?.eventType || '').toUpperCase();
+      const row = eventType === 'DELETE' ? payload?.old : payload?.new;
+      if (!row || !row.id) return;
+
+      const userId = String(row.id);
+      const currentUsers: any[] = StorageService.getUsers();
+      if (eventType === 'DELETE') return;
+
+      const existingIdx = currentUsers.findIndex((u: any) => u && u.id === userId);
+      const partialProfile = {
+        id: userId,
+        ...(row.nome ? { name: row.nome } : {}),
+        ...(row.username ? { username: row.username } : {}),
+        ...(row.email ? { email: row.email } : {}),
+        ...(row.tipo ? { tipo: row.tipo } : {}),
+        ...(row.avatar_url
+          ? String(row.avatar_url).startsWith('#')
+            ? { avatarColor: row.avatar_url }
+            : { avatarUrl: row.avatar_url }
+          : {}),
+      };
+
+      let nextUsers: any[];
+      if (existingIdx !== -1) {
+        nextUsers = currentUsers.map((u: any, idx: number) =>
+          idx === existingIdx ? { ...u, ...partialProfile } : u
+        );
+      } else {
+        nextUsers = [
+          ...currentUsers,
+          {
+            id: userId,
+            name: row.nome || row.email || 'Usuário',
+            username: row.username || row.email || userId,
+            email: row.email || '',
+            avatarColor:
+              row.avatar_url && String(row.avatar_url).startsWith('#') ? row.avatar_url : '#34B1AC',
+            avatarUrl:
+              row.avatar_url && !String(row.avatar_url).startsWith('#') ? row.avatar_url : undefined,
+            tipo: row.tipo || 'membro',
+            status: 'active',
+            isActive: true,
+          },
+        ];
+      }
+
+      this.notifyEntityListeners('users', nextUsers, {
+        action: 'supabase_profiles_changed',
+        targetId: userId,
+      });
+    } catch (e) {
+      console.warn('Erro ao processar alteração postgres_changes (profiles):', e);
     }
   }
 
@@ -875,6 +1166,29 @@ class RealtimeServiceImpl {
           resolvedData = Array.from(map.values());
         }
       } catch {}
+    } else if (
+      storageKey &&
+      typeof window !== 'undefined' &&
+      Array.isArray(data) &&
+      entity === 'activities'
+    ) {
+      const deletedWsIds = getDeletedWorkspaceIds();
+      if (isDestructiveAction) {
+        const deletedWsSet = new Set(deletedWsIds);
+        resolvedData = data
+          .filter((a: any) => a?.id && (!a.workspaceId || !deletedWsSet.has(a.workspaceId)))
+          .slice(0, 500);
+      } else {
+        try {
+          const existingRaw = localStorage.getItem(storageKey);
+          const existingArr = existingRaw ? JSON.parse(existingRaw) : [];
+          if (Array.isArray(existingArr)) {
+            resolvedData = mergeActivityLists(existingArr, data, deletedWsIds, 500);
+          } else {
+            resolvedData = mergeActivityLists([], data, deletedWsIds, 500);
+          }
+        } catch {}
+      }
     }
 
     if (storageKey && typeof window !== 'undefined' && resolvedData !== undefined) {

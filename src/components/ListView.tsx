@@ -306,7 +306,7 @@ export const ListView: React.FC<ListViewProps> = ({
                     {task.fichaTecnica && canAccessFichaTecnicaAndProduction(currentUserRole) && (
                       <span
                         className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-teal-50 dark:bg-teal-950/50 text-[10px] font-semibold text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800/70"
-                        title={`Ficha Técnica: ${task.fichaTecnica.nomeItem} (${task.fichaTecnica.ingredientes?.length || 0} ingredientes)`}
+                        title={`Ficha de Requisição: ${task.fichaTecnica.nomeItem} (${task.fichaTecnica.ingredientes?.length || 0} ingredientes)`}
                       >
                         <FileSpreadsheet className="w-3 h-3 text-teal-600 dark:text-teal-400" />
                         <span>Ficha: {task.fichaTecnica.nomeItem}</span>
@@ -469,7 +469,7 @@ export const ListView: React.FC<ListViewProps> = ({
                           ? 'text-teal-600 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/30'
                           : 'text-zinc-400 hover:text-teal-600 dark:hover:text-teal-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
                       }`}
-                      title={task.fichaTecnica ? `Ficha Técnica: ${task.fichaTecnica.nomeItem}` : 'Ficha Técnica'}
+                      title={task.fichaTecnica ? `Ficha de Requisição: ${task.fichaTecnica.nomeItem}` : 'Ficha de Requisição'}
                     >
                       <FileSpreadsheet className="w-3.5 h-3.5" />
                     </button>
@@ -485,7 +485,7 @@ export const ListView: React.FC<ListViewProps> = ({
                       title={
                         task.fichaTecnica && task.fichaTecnica.ingredientes && task.fichaTecnica.ingredientes.length > 0
                           ? `Produzir ${task.fichaTecnica.nomeItem}`
-                          : 'Preencha a Ficha Técnica antes de produzir'
+                          : 'Preencha a Ficha de Requisição antes de produzir'
                       }
                     >
                       <Factory className="w-3.5 h-3.5" />

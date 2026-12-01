@@ -11,6 +11,7 @@ import {
   WorkspaceRole,
   FichaTecnica,
   ProductionRecord,
+  ChecklistPatch,
 } from '../types/index.ts';
 import {
   X,
@@ -45,6 +46,7 @@ import {
   ChevronUp,
   Package,
   RotateCcw,
+  RefreshCw,
 } from 'lucide-react';
 import {
   PRIORITY_CONFIG,
@@ -64,6 +66,10 @@ import {
   isUserMaster,
   canModifyCompletedTask,
   isTaskInDoneColumn,
+  diffObjectFields,
+  applyChecklistPatch,
+  mergeChecklistsById,
+  getTaskFieldLabel,
 } from '../utils/helpers.ts';
 import { MediaUploader } from './MediaUploader.tsx';
 import { MediaItemCard } from './MediaItemCard.tsx';
@@ -87,6 +93,7 @@ interface TaskModalProps {
   currentUser: User;
   currentUserRole?: WorkspaceRole;
   onSaveTask: (taskData: Partial<Task> & { id?: string }) => void;
+  onPatchChecklistItem?: (taskId: string, patch: ChecklistPatch) => void;
   onDeleteTask?: (taskId: string) => void;
   onDuplicateTask?: (task: Task) => void;
   onArchiveTask?: (taskId: string) => void;
@@ -107,6 +114,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   currentUser,
   currentUserRole = 'member',
   onSaveTask,
+  onPatchChecklistItem,
   onDeleteTask,
   onDuplicateTask,
   onArchiveTask,
@@ -211,6 +219,18 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const hydratedKeyRef = useRef<string | null>(null);
   const isHydratingRef = useRef(false);
   const hasDirtyChangesRef = useRef(false);
+  const baseTaskRef = useRef<Task | null>(null);
+  const remoteSyncTimerRef = useRef<any>(null);
+  const [remoteSyncNotice, setRemoteSyncNotice] = useState<string | null>(null);
+
+  const showRemoteSyncNotice = (msg: string) => {
+    setRemoteSyncNotice(msg);
+    if (remoteSyncTimerRef.current) clearTimeout(remoteSyncTimerRef.current);
+    remoteSyncTimerRef.current = setTimeout(() => {
+      setRemoteSyncNotice(null);
+      remoteSyncTimerRef.current = null;
+    }, 4500);
+  };
 
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
@@ -227,9 +247,15 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = null;
       }
+      if (remoteSyncTimerRef.current) {
+        clearTimeout(remoteSyncTimerRef.current);
+        remoteSyncTimerRef.current = null;
+      }
       hydratedKeyRef.current = null;
+      baseTaskRef.current = null;
       hasDirtyChangesRef.current = false;
       isHydratingRef.current = false;
+      setRemoteSyncNotice(null);
       return;
     }
 
@@ -237,9 +263,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       ? `edit:${taskToEdit.id}`
       : `new:${defaultProjRef.current || ''}:${defaultColRef.current || ''}`;
 
-    // Só hidrata ao abrir o modal ou trocar de card; nunca sobrescreve edição em curso por re-renders externos
+    // Só hidrata ao abrir o modal ou trocar de card; atualizações remotas concorrentes são reconciliadas no effect abaixo
     if (hydratedKeyRef.current === nextKey) return;
     hydratedKeyRef.current = nextKey;
+    baseTaskRef.current = taskToEdit ? { ...taskToEdit } : null;
     hasDirtyChangesRef.current = false;
     isHydratingRef.current = true;
 
@@ -318,18 +345,170 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     return () => clearTimeout(releaseTimer);
   }, [isOpen, taskToEdit?.id]);
 
-  const buildPayload = (isExisting: boolean): Partial<Task> & { id?: string } => {
+  // Reconciliação em tempo real quando outro usuário edita o mesmo card enquanto o modal está aberto:
+  // - Campos que o usuário atual NÃO alterou são atualizados imediatamente na tela.
+  // - Checklist é mesclado item a item pelo ID para preservar marcações concorrentes.
+  // - Se houver conflito no mesmo campo com versão mais recente do servidor, adota a versão mais nova com aviso discreto.
+  useEffect(() => {
+    if (!isOpen || !taskToEdit) return;
+    if (hydratedKeyRef.current !== `edit:${taskToEdit.id}`) return;
+
+    const prevBase = baseTaskRef.current;
+    if (!prevBase) {
+      baseTaskRef.current = { ...taskToEdit };
+      return;
+    }
+
+    const prevTs = Date.parse(prevBase.updatedAt || '') || 0;
+    const nextTs = Date.parse(taskToEdit.updatedAt || '') || 0;
+    if (nextTs <= prevTs && JSON.stringify(prevBase) === JSON.stringify(taskToEdit)) {
+      return;
+    }
+
+    const remoteChangedFields = diffObjectFields<Task>(prevBase, taskToEdit, [
+      'title',
+      'description',
+      'priority',
+      'projectId',
+      'columnId',
+      'dueDate',
+      'assigneeIds',
+      'tags',
+      'checklist',
+      'attachments',
+      'comments',
+      'frameColor',
+      'fichaTecnica',
+      'productionRecords',
+      'isInStock',
+      'stockedAt',
+      'stockedByUserId',
+      'stockedByUserName',
+    ]);
+
+    const changedKeys = Object.keys(remoteChangedFields);
+    if (changedKeys.length === 0) {
+      baseTaskRef.current = { ...taskToEdit };
+      return;
+    }
+
+    const conflictedLabels: string[] = [];
+    isHydratingRef.current = true;
+
+    if ('title' in remoteChangedFields) {
+      const localEdited = title.trim() !== (prevBase.title || '').trim();
+      if (localEdited && title.trim() !== (taskToEdit.title || '').trim()) {
+        conflictedLabels.push(getTaskFieldLabel('title'));
+      }
+      setTitle(taskToEdit.title);
+    }
+
+    if ('description' in remoteChangedFields) {
+      const localEdited = description.trim() !== (prevBase.description || '').trim();
+      if (localEdited && description.trim() !== (taskToEdit.description || '').trim()) {
+        conflictedLabels.push(getTaskFieldLabel('description'));
+      }
+      setDescription(taskToEdit.description || '');
+    }
+
+    if ('priority' in remoteChangedFields) {
+      if (priority !== (prevBase.priority || 'none') && priority !== (taskToEdit.priority || 'none')) {
+        conflictedLabels.push(getTaskFieldLabel('priority'));
+      }
+      setPriority(taskToEdit.priority || 'none');
+    }
+
+    if ('projectId' in remoteChangedFields) {
+      if (projectId !== prevBase.projectId && projectId !== taskToEdit.projectId) {
+        conflictedLabels.push(getTaskFieldLabel('projectId'));
+      }
+      setProjectId(taskToEdit.projectId);
+    }
+
+    if ('columnId' in remoteChangedFields) {
+      if (columnId !== prevBase.columnId && columnId !== taskToEdit.columnId) {
+        conflictedLabels.push(getTaskFieldLabel('columnId'));
+      }
+      setColumnId(taskToEdit.columnId);
+    }
+
+    if ('dueDate' in remoteChangedFields) {
+      const localDue = computeFinalDueDate(dueDateDate, dueDateTime);
+      if (localDue !== (prevBase.dueDate || '') && localDue !== (taskToEdit.dueDate || '')) {
+        conflictedLabels.push(getTaskFieldLabel('dueDate'));
+      }
+      const parsed = parseTaskDueDate(taskToEdit.dueDate);
+      if (parsed) {
+        setDueDateDate(parsed.datePart || '');
+        setDueDateTime(parsed.hasSpecificTime ? parsed.timePart : '');
+      } else if (taskToEdit.dueDate) {
+        setDueDateDate(taskToEdit.dueDate.split('T')[0] || '');
+        setDueDateTime('');
+      } else {
+        setDueDateDate('');
+        setDueDateTime('');
+      }
+    }
+
+    if ('assigneeIds' in remoteChangedFields) {
+      setAssigneeIds(taskToEdit.assigneeIds || []);
+    }
+
+    if ('tags' in remoteChangedFields) {
+      setSelectedTagIds(taskToEdit.tags?.map((t) => t.id) || []);
+    }
+
+    if ('checklist' in remoteChangedFields) {
+      setChecklist((prev) => mergeChecklistsById(prev, taskToEdit.checklist || [], true));
+    }
+
+    if ('comments' in remoteChangedFields) {
+      setComments(taskToEdit.comments || []);
+    }
+
+    if ('attachments' in remoteChangedFields) {
+      setAttachments(taskToEdit.attachments || []);
+    }
+
+    if ('frameColor' in remoteChangedFields) {
+      setFrameColor(taskToEdit.frameColor);
+    }
+
+    if ('fichaTecnica' in remoteChangedFields) {
+      setFichaTecnica(taskToEdit.fichaTecnica || null);
+    }
+
+    if ('productionRecords' in remoteChangedFields) {
+      setProductionRecords(taskToEdit.productionRecords || []);
+    }
+
+    if ('isInStock' in remoteChangedFields) {
+      setIsInStock(Boolean(taskToEdit.isInStock));
+      setStockedAt(taskToEdit.stockedAt || null);
+      setStockedByUserId(taskToEdit.stockedByUserId);
+      setStockedByUserName(taskToEdit.stockedByUserName);
+    }
+
+    baseTaskRef.current = { ...taskToEdit };
+
+    if (conflictedLabels.length > 0) {
+      showRemoteSyncNotice(
+        `Atualizado com edição mais recente de outro usuário (${conflictedLabels.join(', ')}).`
+      );
+    }
+
+    const releaseTimer = setTimeout(() => {
+      isHydratingRef.current = false;
+    }, 0);
+    return () => clearTimeout(releaseTimer);
+  }, [isOpen, taskToEdit]);
+
+  const buildFullCreatePayload = (): Partial<Task> => {
     const selectedTags = tags.filter((t) => selectedTagIds.includes(t.id));
-    const effectiveProjectId =
-      isCompletedBlocked && taskToEdit
-        ? taskToEdit.projectId
-        : projectId || projects[0]?.id || '';
+    const effectiveProjectId = projectId || projects[0]?.id || '';
     const effectiveProject =
       projects.find((p) => p.id === effectiveProjectId) || currentProject;
-    const effectiveColumnId =
-      isCompletedBlocked && taskToEdit
-        ? taskToEdit.columnId
-        : columnId || effectiveProject?.columns[0]?.id || '';
+    const effectiveColumnId = columnId || effectiveProject?.columns[0]?.id || '';
     const targetCol = effectiveProject?.columns.find((c) => c.id === effectiveColumnId);
     const isCompleted = targetCol?.isCompletedColumn || false;
     const finalDueDate = computeFinalDueDate(dueDateDate, dueDateTime);
@@ -338,13 +517,12 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       editingChecklistItemId && editingChecklistText.trim()
         ? checklist.map((item) =>
             item.id === editingChecklistItemId
-              ? { ...item, title: editingChecklistText.trim() }
+              ? { ...item, title: editingChecklistText.trim(), updatedAt: new Date().toISOString() }
               : item
           )
         : checklist;
 
     return {
-      ...(isExisting && taskToEdit ? { id: taskToEdit.id } : {}),
       title: title.trim(),
       description: description.trim(),
       priority,
@@ -367,6 +545,76 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     };
   };
 
+  /**
+   * Constrói um payload ESTRITAMENTE PARCIAL (apenas campos alterados pelo usuário)
+   * em relação ao último snapshot conhecido (`baseTaskRef.current`).
+   */
+  const buildPartialUpdatePayload = (): (Partial<Task> & { id: string }) | null => {
+    if (!taskToEdit) return null;
+    const base = baseTaskRef.current || taskToEdit;
+    const selectedTags = tags.filter((t) => selectedTagIds.includes(t.id));
+    const effectiveProjectId = isCompletedBlocked
+      ? taskToEdit.projectId
+      : projectId || projects[0]?.id || '';
+    const effectiveProject =
+      projects.find((p) => p.id === effectiveProjectId) || currentProject;
+    const effectiveColumnId = isCompletedBlocked
+      ? taskToEdit.columnId
+      : columnId || effectiveProject?.columns[0]?.id || '';
+    const finalDueDate = computeFinalDueDate(dueDateDate, dueDateTime);
+
+    const candidate: Partial<Task> = {
+      title: title.trim(),
+      description: description.trim(),
+      priority,
+      projectId: effectiveProjectId,
+      columnId: effectiveColumnId,
+      dueDate: finalDueDate,
+      assigneeIds,
+      tags: selectedTags,
+      attachments,
+      comments,
+      frameColor: frameColor || undefined,
+      fichaTecnica: fichaTecnica || null,
+      productionRecords: productionRecords || [],
+      isInStock,
+      stockedAt: isInStock ? stockedAt || null : null,
+      stockedByUserId: isInStock ? stockedByUserId : undefined,
+      stockedByUserName: isInStock ? stockedByUserName : undefined,
+    };
+
+    // Quando onPatchChecklistItem está ativo, o checklist é gravado de forma isolada por item ID
+    if (!onPatchChecklistItem) {
+      candidate.checklist =
+        editingChecklistItemId && editingChecklistText.trim()
+          ? checklist.map((item) =>
+              item.id === editingChecklistItemId
+                ? { ...item, title: editingChecklistText.trim(), updatedAt: new Date().toISOString() }
+                : item
+            )
+          : checklist;
+    }
+
+    const diff = diffObjectFields<Task>(base, candidate);
+    if (Object.keys(diff).length === 0) return null;
+
+    if (diff.columnId !== undefined) {
+      const targetCol = effectiveProject?.columns.find((c) => c.id === diff.columnId);
+      diff.isCompleted = Boolean(targetCol?.isCompletedColumn);
+    }
+
+    baseTaskRef.current = {
+      ...base,
+      ...diff,
+      updatedAt: new Date().toISOString(),
+    };
+
+    return {
+      id: taskToEdit.id,
+      ...diff,
+    };
+  };
+
   useEffect(() => {
     if (!isOpen || !taskToEdit || isHydratingRef.current || !title.trim()) return;
 
@@ -376,7 +624,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     autoSaveTimerRef.current = setTimeout(() => {
       autoSaveTimerRef.current = null;
       hasDirtyChangesRef.current = false;
-      onSaveTask(buildPayload(true));
+      const partial = buildPartialUpdatePayload();
+      if (partial) {
+        onSaveTask(partial);
+      }
     }, 350);
 
     return () => {
@@ -394,12 +645,12 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     dueDateTime,
     assigneeIds,
     selectedTagIds,
-    checklist,
     attachments,
     comments,
     frameColor,
     fichaTecnica,
     productionRecords,
+    onPatchChecklistItem ? null : checklist,
   ]);
 
   const handleCloseWithFlush = () => {
@@ -409,7 +660,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     }
     if (taskToEdit && hasDirtyChangesRef.current && title.trim()) {
       hasDirtyChangesRef.current = false;
-      onSaveTask(buildPayload(true));
+      const partial = buildPartialUpdatePayload();
+      if (partial) {
+        onSaveTask(partial);
+      }
     }
     onClose();
   };
@@ -426,41 +680,28 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     }
     hasDirtyChangesRef.current = false;
 
-    onSaveTask(buildPayload(Boolean(taskToEdit)));
+    if (taskToEdit) {
+      const partial = buildPartialUpdatePayload();
+      if (partial) {
+        onSaveTask(partial);
+      }
+    } else {
+      onSaveTask(buildFullCreatePayload());
+    }
     onClose();
   };
 
-  // Handlers para Ficha Técnica
+  // Handlers para Ficha de Requisição (envio estritamente parcial)
   const handleSaveFichaTecnica = (savedFicha: FichaTecnica) => {
     setFichaTecnica(savedFicha);
     setNoFichaAlert(null);
     if (taskToEdit) {
-      const selectedTags = tags.filter((t) => selectedTagIds.includes(t.id));
-      const targetCol = currentProject?.columns.find((c) => c.id === columnId);
-      const isCompleted = targetCol?.isCompletedColumn || false;
-      const finalDueDate = computeFinalDueDate(dueDateDate, dueDateTime);
-
+      if (baseTaskRef.current) {
+        baseTaskRef.current = { ...baseTaskRef.current, fichaTecnica: savedFicha, updatedAt: new Date().toISOString() };
+      }
       onSaveTask({
         id: taskToEdit.id,
-        title: title.trim() || taskToEdit.title,
-        description: description.trim(),
-        priority,
-        projectId: projectId || projects[0]?.id || '',
-        columnId: columnId || currentProject?.columns[0]?.id || '',
-        dueDate: finalDueDate,
-        assigneeIds,
-        tags: selectedTags,
-        checklist,
-        attachments,
-        comments,
-        isCompleted,
-        isInStock,
-        stockedAt: isInStock ? stockedAt || null : null,
-        stockedByUserId: isInStock ? stockedByUserId : undefined,
-        stockedByUserName: isInStock ? stockedByUserName : undefined,
-        frameColor: frameColor || undefined,
         fichaTecnica: savedFicha,
-        productionRecords,
       });
     }
   };
@@ -468,32 +709,12 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const handleDeleteFichaTecnica = () => {
     setFichaTecnica(null);
     if (taskToEdit) {
-      const selectedTags = tags.filter((t) => selectedTagIds.includes(t.id));
-      const targetCol = currentProject?.columns.find((c) => c.id === columnId);
-      const isCompleted = targetCol?.isCompletedColumn || false;
-      const finalDueDate = computeFinalDueDate(dueDateDate, dueDateTime);
-
+      if (baseTaskRef.current) {
+        baseTaskRef.current = { ...baseTaskRef.current, fichaTecnica: null, updatedAt: new Date().toISOString() };
+      }
       onSaveTask({
         id: taskToEdit.id,
-        title: title.trim() || taskToEdit.title,
-        description: description.trim(),
-        priority,
-        projectId: projectId || projects[0]?.id || '',
-        columnId: columnId || currentProject?.columns[0]?.id || '',
-        dueDate: finalDueDate,
-        assigneeIds,
-        tags: selectedTags,
-        checklist,
-        attachments,
-        comments,
-        isCompleted,
-        isInStock,
-        stockedAt: isInStock ? stockedAt || null : null,
-        stockedByUserId: isInStock ? stockedByUserId : undefined,
-        stockedByUserName: isInStock ? stockedByUserName : undefined,
-        frameColor: frameColor || undefined,
-        fichaTecnica: undefined,
-        productionRecords,
+        fichaTecnica: null,
       });
     }
   };
@@ -501,7 +722,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   // Handlers para Produção
   const handleOpenProduction = () => {
     if (!fichaTecnica || !fichaTecnica.ingredientes || fichaTecnica.ingredientes.length === 0) {
-      setNoFichaAlert('Preencha a Ficha Técnica antes de produzir.');
+      setNoFichaAlert('Preencha a Ficha de Requisição antes de produzir.');
       setTimeout(() => {
         setNoFichaAlert(null);
       }, 4000);
@@ -515,21 +736,15 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     const updatedRecords = [record, ...productionRecords];
     setProductionRecords(updatedRecords);
 
-    // Mantém o card exatamente no quadro/coluna atual sem mover para Concluído
-    const currentColumnId =
-      columnId || taskToEdit?.columnId || currentProject?.columns[0]?.id || '';
-    const currentCol = currentProject?.columns.find((c) => c.id === currentColumnId);
-    const currentIsCompleted = currentCol?.isCompletedColumn || false;
-
     // Feedback visual de sucesso
     setNoFichaAlert(null);
-    setProductionSuccessAlert('Produção confirmada e salva na Ficha Técnica!');
+    setProductionSuccessAlert('Produção confirmada e salva na Ficha de Requisição!');
     setTimeout(() => {
       setProductionSuccessAlert(null);
     }, 5000);
 
     // Registro visual no histórico de comentários
-    const newCommentContent = `🏭 Ordem de Produção Confirmada: ${record.quantidadeDesejada} ${record.unidadeProducao} de "${record.nomeItem}" (Fator ${record.fator.toFixed(2)}x) por ${record.producedByUserName || currentUser.name}. Salva na Ficha Técnica.`;
+    const newCommentContent = `🏭 Ordem de Produção Confirmada: ${record.quantidadeDesejada} ${record.unidadeProducao} de "${record.nomeItem}" (Fator ${record.fator.toFixed(2)}x) por ${record.producedByUserName || currentUser.name}. Salva na Ficha de Requisição.`;
     const newCom: Comment = {
       id: `com-prod-${Date.now()}`,
       authorId: currentUser.id,
@@ -540,31 +755,18 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     setComments(updatedComments);
 
     if (taskToEdit) {
-      const selectedTags = tags.filter((t) => selectedTagIds.includes(t.id));
-      const finalDueDate = computeFinalDueDate(dueDateDate, dueDateTime);
-
+      if (baseTaskRef.current) {
+        baseTaskRef.current = {
+          ...baseTaskRef.current,
+          productionRecords: updatedRecords,
+          comments: updatedComments,
+          updatedAt: new Date().toISOString(),
+        };
+      }
       onSaveTask({
         id: taskToEdit.id,
-        title: title.trim() || taskToEdit.title,
-        description: description.trim(),
-        priority,
-        projectId: projectId || projects[0]?.id || '',
-        columnId: currentColumnId,
-        dueDate: finalDueDate,
-        assigneeIds,
-        tags: selectedTags,
-        checklist,
-        attachments,
-        comments: updatedComments,
-        isCompleted: currentIsCompleted,
-        completedAt: taskToEdit.completedAt,
-        isInStock,
-        stockedAt: isInStock ? stockedAt || null : null,
-        stockedByUserId: isInStock ? stockedByUserId : undefined,
-        stockedByUserName: isInStock ? stockedByUserName : undefined,
-        frameColor: frameColor || undefined,
-        fichaTecnica: fichaTecnica || undefined,
         productionRecords: updatedRecords,
+        comments: updatedComments,
       });
 
       if (onAddComment) {
@@ -607,23 +809,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     const resolvedTitle = title.trim() || taskToEdit?.title || 'Card';
 
     if (taskToEdit) {
-      const selectedTags = tags.filter((t) => selectedTagIds.includes(t.id));
-      const finalDueDate = computeFinalDueDate(dueDateDate, dueDateTime);
-      const currentColumnId =
-        columnId || taskToEdit.columnId || currentProject?.columns[0]?.id || '';
-
-      onSaveTask({
+      const stockPatch: Partial<Task> & { id: string } = {
         id: taskToEdit.id,
-        title: resolvedTitle,
-        description: description.trim(),
-        priority,
-        projectId: targetProjId,
-        columnId: currentColumnId,
-        dueDate: finalDueDate,
-        assigneeIds,
-        tags: selectedTags,
-        checklist,
-        attachments,
         comments: updatedComments,
         isCompleted: true,
         completedAt: taskToEdit.completedAt || nowIso,
@@ -631,10 +818,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         stockedAt: nowIso,
         stockedByUserId: currentUser.id,
         stockedByUserName: currentUser.name,
-        frameColor: frameColor || undefined,
-        fichaTecnica: fichaTecnica || undefined,
-        productionRecords,
-      });
+      };
+      if (baseTaskRef.current) {
+        baseTaskRef.current = { ...baseTaskRef.current, ...stockPatch, updatedAt: nowIso };
+      }
+      onSaveTask(stockPatch);
 
       if (onAddComment) {
         onAddComment(taskToEdit.id, newCommentContent, []);
@@ -650,6 +838,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
   const handleRemoveFromStockInModal = () => {
     if (!canStock || !isInStock) return;
+    const nowIso = new Date().toISOString();
     setIsInStock(false);
     setStockedAt(null);
     setStockedByUserId(undefined);
@@ -661,56 +850,75 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     }, 4000);
 
     if (taskToEdit) {
-      const selectedTags = tags.filter((t) => selectedTagIds.includes(t.id));
-      const finalDueDate = computeFinalDueDate(dueDateDate, dueDateTime);
-      const currentColumnId =
-        columnId || taskToEdit.columnId || currentProject?.columns[0]?.id || '';
-
-      onSaveTask({
+      const unstockPatch: Partial<Task> & { id: string } = {
         id: taskToEdit.id,
-        title: title.trim() || taskToEdit.title,
-        description: description.trim(),
-        priority,
-        projectId: projectId || projects[0]?.id || '',
-        columnId: currentColumnId,
-        dueDate: finalDueDate,
-        assigneeIds,
-        tags: selectedTags,
-        checklist,
-        attachments,
-        comments,
-        isCompleted: isCardCompleted,
-        completedAt: taskToEdit.completedAt,
         isInStock: false,
         stockedAt: null,
         stockedByUserId: undefined,
         stockedByUserName: undefined,
-        frameColor: frameColor || undefined,
-        fichaTecnica: fichaTecnica || undefined,
-        productionRecords,
-      });
+      };
+      if (baseTaskRef.current) {
+        baseTaskRef.current = { ...baseTaskRef.current, ...unstockPatch, updatedAt: nowIso };
+      }
+      onSaveTask(unstockPatch);
     }
   };
 
-  // Checklist handlers
+  // Checklist handlers — mutações isoladas por ID do item para edição simultânea sem sobrescritas
   const handleAddChecklistItem = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newChecklistText.trim()) return;
+    const trimmed = newChecklistText.trim();
+    if (!trimmed) return;
+    const nowIso = new Date().toISOString();
     const newItem: ChecklistItem = {
-      id: `check-${Date.now()}`,
-      title: newChecklistText.trim(),
+      id: `check-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: trimmed,
       isCompleted: false,
+      updatedAt: nowIso,
     };
-    setChecklist((prev) => [...prev, newItem]);
+    const patch: ChecklistPatch = {
+      op: 'add',
+      itemId: newItem.id,
+      title: trimmed,
+      isCompleted: false,
+      item: newItem,
+      updatedAt: nowIso,
+    };
+    setChecklist((prev) => applyChecklistPatch(prev, patch));
     setNewChecklistText('');
+    if (taskToEdit && onPatchChecklistItem) {
+      if (baseTaskRef.current) {
+        baseTaskRef.current = {
+          ...baseTaskRef.current,
+          checklist: applyChecklistPatch(baseTaskRef.current.checklist, patch),
+          updatedAt: nowIso,
+        };
+      }
+      onPatchChecklistItem(taskToEdit.id, patch);
+    }
   };
 
   const handleToggleChecklistItem = (itemId: string) => {
-    setChecklist((prev) =>
-      prev.map((item) =>
-        item.id === itemId ? { ...item, isCompleted: !item.isCompleted } : item
-      )
-    );
+    const nowIso = new Date().toISOString();
+    const target = checklist.find((i) => i.id === itemId);
+    const nextCompleted = target ? !target.isCompleted : true;
+    const patch: ChecklistPatch = {
+      op: 'toggle',
+      itemId,
+      isCompleted: nextCompleted,
+      updatedAt: nowIso,
+    };
+    setChecklist((prev) => applyChecklistPatch(prev, patch));
+    if (taskToEdit && onPatchChecklistItem) {
+      if (baseTaskRef.current) {
+        baseTaskRef.current = {
+          ...baseTaskRef.current,
+          checklist: applyChecklistPatch(baseTaskRef.current.checklist, patch),
+          updatedAt: nowIso,
+        };
+      }
+      onPatchChecklistItem(taskToEdit.id, patch);
+    }
   };
 
   const handleStartEditChecklistItem = (item: ChecklistItem) => {
@@ -722,9 +930,24 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const handleCommitEditChecklistItem = (itemId: string) => {
     const trimmed = editingChecklistText.trim();
     if (trimmed) {
-      setChecklist((prev) =>
-        prev.map((item) => (item.id === itemId ? { ...item, title: trimmed } : item))
-      );
+      const nowIso = new Date().toISOString();
+      const patch: ChecklistPatch = {
+        op: 'update',
+        itemId,
+        title: trimmed,
+        updatedAt: nowIso,
+      };
+      setChecklist((prev) => applyChecklistPatch(prev, patch));
+      if (taskToEdit && onPatchChecklistItem) {
+        if (baseTaskRef.current) {
+          baseTaskRef.current = {
+            ...baseTaskRef.current,
+            checklist: applyChecklistPatch(baseTaskRef.current.checklist, patch),
+            updatedAt: nowIso,
+          };
+        }
+        onPatchChecklistItem(taskToEdit.id, patch);
+      }
     }
     setEditingChecklistItemId(null);
     setEditingChecklistText('');
@@ -736,10 +959,26 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   };
 
   const handleDeleteChecklistItem = (itemId: string) => {
-    setChecklist((prev) => prev.filter((item) => item.id !== itemId));
+    const nowIso = new Date().toISOString();
+    const patch: ChecklistPatch = {
+      op: 'delete',
+      itemId,
+      updatedAt: nowIso,
+    };
+    setChecklist((prev) => applyChecklistPatch(prev, patch));
     if (editingChecklistItemId === itemId) {
       setEditingChecklistItemId(null);
       setEditingChecklistText('');
+    }
+    if (taskToEdit && onPatchChecklistItem) {
+      if (baseTaskRef.current) {
+        baseTaskRef.current = {
+          ...baseTaskRef.current,
+          checklist: applyChecklistPatch(baseTaskRef.current.checklist, patch),
+          updatedAt: nowIso,
+        };
+      }
+      onPatchChecklistItem(taskToEdit.id, patch);
     }
   };
 
@@ -877,7 +1116,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 <span>Retirar do Estoque</span>
               </button>
             )}
-            {/* Botão de Ficha Técnica: exclusivo para Master, Dono e Administrador */}
+            {/* Botão de Ficha de Requisição: exclusivo para Master, Dono e Administrador */}
             {canManageFicha && (
               <button
                 type="button"
@@ -887,10 +1126,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                     ? 'bg-teal-50 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300 border-teal-300 dark:border-teal-800 hover:bg-teal-100 dark:hover:bg-teal-900/50 shadow-xs'
                     : 'text-slate-700 dark:text-slate-200 hover:text-teal-600 dark:hover:text-teal-400 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-750 border-slate-200 dark:border-slate-700'
                 }`}
-                title={fichaTecnica ? `Ficha Técnica: ${fichaTecnica.nomeItem}` : 'Adicionar ou visualizar Ficha Técnica'}
+                title={fichaTecnica ? `Ficha de Requisição: ${fichaTecnica.nomeItem}` : 'Adicionar ou visualizar Ficha de Requisição'}
               >
                 <FileSpreadsheet className={`w-3.5 h-3.5 ${fichaTecnica ? 'text-teal-600 dark:text-teal-400' : 'text-teal-500'}`} />
-                <span>Ficha Técnica</span>
+                <span>Ficha de Requisição</span>
                 {fichaTecnica && (
                   <span className="ml-0.5 px-1.5 py-0.2 bg-teal-600 text-white rounded-full text-[10px] font-bold">
                     {fichaTecnica.ingredientes?.length || 0}
@@ -899,7 +1138,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               </button>
             )}
 
-            {/* Botão Produzir integrado com Ficha Técnica: Master, Dono, Administrador e Produção */}
+            {/* Botão Produzir integrado com Ficha de Requisição: Master, Dono, Administrador e Produção */}
             {canProduce && (
               <button
                 type="button"
@@ -912,7 +1151,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 title={
                   fichaTecnica && fichaTecnica.ingredientes && fichaTecnica.ingredientes.length > 0
                     ? 'Abrir ordem de produção com cálculo automático de ingredientes'
-                    : 'Preencha a Ficha Técnica antes de produzir'
+                    : 'Preencha a Ficha de Requisição antes de produzir'
                 }
               >
                 <Factory className={`w-3.5 h-3.5 ${fichaTecnica ? 'text-white' : 'text-slate-400'}`} />
@@ -1005,7 +1244,25 @@ export const TaskModal: React.FC<TaskModalProps> = ({
           </div>
         )}
 
-        {/* Alerta de Ficha Técnica ausente ao tentar produzir */}
+        {/* Aviso discreto de reconciliação de conflito em tempo real */}
+        {remoteSyncNotice && (
+          <div className="px-6 py-2 bg-blue-50 dark:bg-blue-950/60 border-b border-blue-200 dark:border-blue-800 flex items-center justify-between gap-2 text-xs text-blue-800 dark:text-blue-200 font-medium animate-in fade-in duration-200">
+            <div className="flex items-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+              <span>{remoteSyncNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRemoteSyncNotice(null)}
+              className="p-0.5 rounded hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-600 dark:text-blue-300 cursor-pointer"
+              aria-label="Fechar aviso de sincronização"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Alerta de Ficha de Requisição ausente ao tentar produzir */}
         {noFichaAlert && (
           <div className="px-6 py-2.5 bg-amber-50 dark:bg-amber-950/70 border-b border-amber-200 dark:border-amber-800 flex items-center justify-between text-xs text-amber-800 dark:text-amber-200 font-semibold animate-in fade-in slide-in-from-top-1 duration-200">
             <div className="flex items-center gap-2">
@@ -1020,7 +1277,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               }}
               className="text-[11px] font-bold text-teal-700 dark:text-teal-300 hover:underline cursor-pointer bg-white dark:bg-slate-800 px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700 shadow-2xs"
             >
-              + Preencher Ficha Técnica
+              + Preencher Ficha de Requisição
             </button>
           </div>
         )}
@@ -1240,7 +1497,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                     </div>
                     <div>
                       <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200 flex items-center gap-1.5 flex-wrap">
-                        <span>Ficha Técnica</span>
+                        <span>Ficha de Requisição</span>
                         {fichaTecnica && (
                           <span className="text-[10px] normal-case font-bold px-2 py-0.5 rounded-full bg-teal-600 text-white shadow-2xs">
                             {fichaTecnica.nomeItem}
@@ -1270,7 +1527,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                           </button>
                         )}
 
-                        {/* Botão Estoque ao lado do Produzir dentro da Ficha Técnica (somente quando card está em Concluído) */}
+                        {/* Botão Estoque ao lado do Produzir dentro da Ficha de Requisição (somente quando card está em Concluído) */}
                         {canStock && isCardCompleted && (
                           isInStock ? (
                             <span
@@ -1308,7 +1565,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                               type="button"
                               onClick={handleDeleteFichaTecnica}
                               className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg transition-colors cursor-pointer"
-                              title="Remover Ficha Técnica deste card"
+                              title="Remover Ficha de Requisição deste card"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -1324,7 +1581,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-teal-600 hover:bg-teal-700 active:scale-98 rounded-xl shadow-xs transition-all cursor-pointer"
                       >
                         <FileSpreadsheet className="w-3.5 h-3.5" />
-                        <span>+ Preencher Ficha Técnica</span>
+                        <span>+ Preencher Ficha de Requisição</span>
                       </button>
                     )}
                   </div>
@@ -1497,7 +1754,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   >
                     <div>
                       <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                        Nenhuma ficha técnica vinculada a este card.
+                        Nenhuma ficha de requisição vinculada a este card.
                       </p>
                       <span className="text-[11px] text-slate-500 dark:text-slate-400">
                         Preencha os ingredientes para liberar o botão de cálculo de produção.
@@ -1511,7 +1768,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                           handleOpenProduction();
                         }}
                         className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-bold rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 hover:border-amber-400 hover:text-amber-600 transition-all cursor-pointer"
-                        title="Preencha a Ficha Técnica antes de produzir"
+                        title="Preencha a Ficha de Requisição antes de produzir"
                       >
                         <Factory className="w-3.5 h-3.5" />
                         <span>Produzir</span>
@@ -2169,7 +2426,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   title={
                     fichaTecnica && fichaTecnica.ingredientes && fichaTecnica.ingredientes.length > 0
                       ? 'Produzir este item'
-                      : 'Preencha a Ficha Técnica antes de produzir'
+                      : 'Preencha a Ficha de Requisição antes de produzir'
                   }
                 >
                   <Factory className="w-3.5 h-3.5" />

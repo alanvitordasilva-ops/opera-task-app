@@ -175,7 +175,7 @@ export const ProductionModal: React.FC<ProductionModalProps> = ({
     }
 
     if (!fichaTecnica) {
-      setErrorMsg('Ficha Técnica não encontrada.');
+      setErrorMsg('Ficha de Requisição não encontrada.');
       return;
     }
 
@@ -352,7 +352,7 @@ export const ProductionModal: React.FC<ProductionModalProps> = ({
         {isSuccess && (
           <div className="mx-6 mt-4 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex items-center gap-2.5 text-emerald-800 dark:text-emerald-300 text-xs font-semibold animate-in fade-in duration-150">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-            <span>Produção confirmada e salva na Ficha Técnica!</span>
+            <span>Produção confirmada e salva na Ficha de Requisição!</span>
           </div>
         )}
 
@@ -464,7 +464,7 @@ export const ProductionModal: React.FC<ProductionModalProps> = ({
                   <div className="pt-2 border-t border-teal-200/60 dark:border-teal-900/40 text-xs space-y-1.5 animate-in fade-in duration-150">
                     <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-400">
                       <span className="font-semibold">
-                        Rendimento base cadastrado na Ficha Técnica:
+                        Rendimento base cadastrado na Ficha de Requisição:
                       </span>
                       <div className="flex items-center gap-1.5 w-44">
                         <input
@@ -731,7 +731,7 @@ export const ProductionModal: React.FC<ProductionModalProps> = ({
                           </div>
                         ) : (
                           <div className="text-[11px] text-slate-400 italic">
-                            Ingredientes da Ficha Técnica
+                            Ingredientes da Ficha de Requisição
                           </div>
                         )}
                       </div>

@@ -243,7 +243,7 @@ COMMIT;
                   <ul className="mt-1 space-y-0.5 text-red-700 dark:text-red-400">
                     <li>✕ Todas as empresas/clientes criadas durante os testes</li>
                     <li>✕ Todos os usuários, donos e membros não-master</li>
-                    <li>✕ Todos os quadros, cards, tarefas e fichas técnicas secundárias</li>
+                    <li>✕ Todos os quadros, cards, tarefas e fichas de requisição secundárias</li>
                     <li>✕ Notificações e histórico de atividades de teste</li>
                   </ul>
                 </div>

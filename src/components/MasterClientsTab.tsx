@@ -1436,7 +1436,7 @@ export const MasterClientsTab: React.FC<MasterClientsTabProps> = ({
                     </p>
                   </div>
                   <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
-                    <p className="text-[10px] text-slate-500 uppercase font-semibold">Fichas Técnicas</p>
+                    <p className="text-[10px] text-slate-500 uppercase font-semibold">Fichas de Requisição</p>
                     <p className="text-lg font-black text-teal-600 dark:text-teal-400 mt-0.5">
                       {stats.fichasCount}
                     </p>

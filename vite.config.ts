@@ -305,6 +305,32 @@ function operataskRealtimePlugin() {
                   });
                   sharedCache.workspaces = Array.from(wsMap.values());
                 }
+              } else if (data.entity === 'activities' && Array.isArray(data.payload)) {
+                const deletedWsSet = new Set<string>(sharedCache.deletedWorkspaceIds || []);
+                if (isResetOrDelete) {
+                  sharedCache.activities = data.payload
+                    .filter((a: any) => a?.id && (!a.workspaceId || !deletedWsSet.has(a.workspaceId)))
+                    .slice(0, 500);
+                } else {
+                  const actMap = new Map<string, any>();
+                  (sharedCache.activities || []).forEach((a: any) => {
+                    if (a?.id && (!a.workspaceId || !deletedWsSet.has(a.workspaceId))) {
+                      actMap.set(a.id, a);
+                    }
+                  });
+                  data.payload.forEach((a: any) => {
+                    if (!a?.id || (a.workspaceId && deletedWsSet.has(a.workspaceId))) return;
+                    const prev = actMap.get(a.id);
+                    actMap.set(a.id, prev ? { ...prev, ...a } : a);
+                  });
+                  sharedCache.activities = Array.from(actMap.values())
+                    .sort((a: any, b: any) => {
+                      const ta = Date.parse(a?.timestamp || '') || 0;
+                      const tb = Date.parse(b?.timestamp || '') || 0;
+                      return tb - ta;
+                    })
+                    .slice(0, 500);
+                }
               } else {
                 sharedCache[data.entity] = data.payload;
               }
@@ -565,6 +591,174 @@ function operataskRealtimePlugin() {
                 Array.isArray(sharedCache.deletedTaskIds) ? sharedCache.deletedTaskIds : []
               );
 
+              const mergeChecklistsServer = (baseList: any[], incomingList: any[]) => {
+                const base = Array.isArray(baseList) ? baseList : [];
+                const incoming = Array.isArray(incomingList) ? incomingList : [];
+                if (base.length === 0) return incoming;
+                if (incoming.length === 0) return base;
+                const hasTs = base.some((c: any) => c?.updatedAt) || incoming.some((c: any) => c?.updatedAt);
+                if (!hasTs) return incoming;
+                const baseMap = new Map<string, any>();
+                base.forEach((c: any) => c?.id && baseMap.set(c.id, c));
+                return incoming.map((inc: any) => {
+                  const prev = inc?.id ? baseMap.get(inc.id) : null;
+                  if (!prev) return inc;
+                  const pTs = Date.parse(prev.updatedAt || '') || 0;
+                  const iTs = Date.parse(inc.updatedAt || '') || 0;
+                  return pTs > iTs ? prev : inc;
+                });
+              };
+
+              const applyChecklistPatchServer = (list: any[], patch: any) => {
+                const items = Array.isArray(list) ? [...list] : [];
+                const ts = patch?.updatedAt || new Date().toISOString();
+                if (patch?.op === 'add') {
+                  const newItem = patch.item
+                    ? { ...patch.item, updatedAt: patch.item.updatedAt || ts }
+                    : { id: patch.itemId, title: String(patch.title || '').trim(), isCompleted: Boolean(patch.isCompleted), updatedAt: ts };
+                  const idx = items.findIndex((i: any) => i?.id === newItem.id);
+                  if (idx !== -1) {
+                    items[idx] = { ...items[idx], ...newItem, updatedAt: ts };
+                    return items;
+                  }
+                  return [...items, newItem];
+                }
+                if (patch?.op === 'delete') return items.filter((i: any) => i?.id !== patch.itemId);
+                if (patch?.op === 'toggle') {
+                  return items.map((i: any) =>
+                    i?.id === patch.itemId
+                      ? { ...i, isCompleted: typeof patch.isCompleted === 'boolean' ? patch.isCompleted : !i.isCompleted, updatedAt: ts }
+                      : i
+                  );
+                }
+                if (patch?.op === 'update') {
+                  return items.map((i: any) =>
+                    i?.id === patch.itemId
+                      ? {
+                          ...i,
+                          ...(patch.title !== undefined ? { title: patch.title } : {}),
+                          ...(typeof patch.isCompleted === 'boolean' ? { isCompleted: patch.isCompleted } : {}),
+                          updatedAt: ts,
+                        }
+                      : i
+                  );
+                }
+                return items;
+              };
+
+              if (body.checklistPatch && body.checklistPatch.taskId && body.checklistPatch.patch) {
+                const { taskId, patch } = body.checklistPatch;
+                let patchedTask: any = null;
+                sharedCache.tasks = (sharedCache.tasks || []).map((t: any) => {
+                  if (!t || t.id !== taskId) return t;
+                  const prevMs = Date.parse(t.updatedAt || '') || 0;
+                  const nextUpdatedAt = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
+                  patchedTask = {
+                    ...t,
+                    checklist: applyChecklistPatchServer(t.checklist, patch),
+                    updatedAt: nextUpdatedAt,
+                  };
+                  return patchedTask;
+                });
+                const version = bumpVersion();
+                writeDb(sharedCache);
+                broadcastWs({
+                  type: 'SYNC_UPDATE',
+                  entity: 'tasks',
+                  payload: sharedCache.tasks,
+                  version,
+                  clientId: body.clientId || undefined,
+                  actionMeta: { action: 'patch_checklist_item', targetId: taskId },
+                });
+                res.end(
+                  JSON.stringify({
+                    status: 'ok',
+                    task: patchedTask,
+                    version,
+                    timestamp: new Date().toISOString(),
+                  })
+                );
+                return;
+              }
+
+              if (body.taskPatch && body.taskPatch.id && body.taskPatch.updates) {
+                const { id: patchTaskId, updates: patchUpdates, expectedUpdatedAt, fallbackTask } = body.taskPatch;
+                const existingIdx = (sharedCache.tasks || []).findIndex((t: any) => t?.id === patchTaskId);
+                if (existingIdx !== -1) {
+                  const serverTask = sharedCache.tasks[existingIdx];
+                  const serverMs = Date.parse(serverTask.updatedAt || serverTask.createdAt || '') || 0;
+                  const expectedMs = expectedUpdatedAt ? Date.parse(expectedUpdatedAt) || 0 : 0;
+                  if (expectedMs > 0 && serverMs > expectedMs + 50) {
+                    const conflictedFields = Object.keys(patchUpdates).filter(
+                      (k) => k !== 'updatedAt' && k !== 'id' && JSON.stringify(serverTask[k]) !== JSON.stringify(patchUpdates[k])
+                    );
+                    res.end(
+                      JSON.stringify({
+                        status: 'ok',
+                        conflict: conflictedFields.length > 0,
+                        conflictedFields,
+                        task: serverTask,
+                        version: sharedCache.version,
+                      })
+                    );
+                    return;
+                  }
+                  const nextUpdatedAt = new Date(Math.max(Date.now(), serverMs + 1)).toISOString();
+                  const mergedTask = {
+                    ...serverTask,
+                    ...patchUpdates,
+                    ...(Array.isArray(patchUpdates.checklist)
+                      ? { checklist: mergeChecklistsServer(serverTask.checklist, patchUpdates.checklist) }
+                      : {}),
+                    updatedAt: nextUpdatedAt,
+                  };
+                  sharedCache.tasks[existingIdx] = mergedTask;
+                  const version = bumpVersion();
+                  writeDb(sharedCache);
+                  broadcastWs({
+                    type: 'SYNC_UPDATE',
+                    entity: 'tasks',
+                    payload: sharedCache.tasks,
+                    version,
+                    clientId: body.clientId || undefined,
+                    actionMeta: { action: 'update_task', targetId: patchTaskId },
+                  });
+                  res.end(
+                    JSON.stringify({
+                      status: 'ok',
+                      conflict: false,
+                      task: mergedTask,
+                      version,
+                      timestamp: new Date().toISOString(),
+                    })
+                  );
+                  return;
+                } else if (fallbackTask && !deletedSet.has(patchTaskId)) {
+                  const createdTask = { ...fallbackTask, ...patchUpdates };
+                  sharedCache.tasks = [createdTask, ...(sharedCache.tasks || [])];
+                  const version = bumpVersion();
+                  writeDb(sharedCache);
+                  broadcastWs({
+                    type: 'SYNC_UPDATE',
+                    entity: 'tasks',
+                    payload: sharedCache.tasks,
+                    version,
+                    clientId: body.clientId || undefined,
+                    actionMeta: { action: 'update_task', targetId: patchTaskId },
+                  });
+                  res.end(
+                    JSON.stringify({
+                      status: 'ok',
+                      conflict: false,
+                      task: createdTask,
+                      version,
+                      timestamp: new Date().toISOString(),
+                    })
+                  );
+                  return;
+                }
+              }
+
               if (Array.isArray(body.tasks)) {
                 if (body.replaceAll) {
                   sharedCache.tasks = body.tasks.filter(
@@ -600,8 +794,19 @@ function operataskRealtimePlugin() {
                       return;
                     }
                     const prev = taskMap.get(t.id);
-                    if (!prev || getTs(t) >= getTs(prev)) {
-                      taskMap.set(t.id, prev ? { ...prev, ...t } : t);
+                    if (!prev) {
+                      taskMap.set(t.id, t);
+                    } else if (getTs(t) >= getTs(prev)) {
+                      taskMap.set(t.id, {
+                        ...prev,
+                        ...t,
+                        checklist: mergeChecklistsServer(prev.checklist, t.checklist),
+                      });
+                    } else {
+                      taskMap.set(t.id, {
+                        ...prev,
+                        checklist: mergeChecklistsServer(t.checklist, prev.checklist),
+                      });
                     }
                   });
                   sharedCache.tasks = Array.from(taskMap.values());
@@ -621,7 +826,36 @@ function operataskRealtimePlugin() {
               }
 
               if (Array.isArray(body.tags)) sharedCache.tags = body.tags;
-              if (Array.isArray(body.activities)) sharedCache.activities = body.activities;
+              if (Array.isArray(body.activities)) {
+                if (body.replaceAll) {
+                  sharedCache.activities = body.activities
+                    .filter((a: any) => a?.id && (!a.workspaceId || !deletedWsSet.has(a.workspaceId)))
+                    .slice(0, 500);
+                } else {
+                  const actMap = new Map<string, any>();
+                  (sharedCache.activities || []).forEach((a: any) => {
+                    if (a?.id && (!a.workspaceId || !deletedWsSet.has(a.workspaceId))) {
+                      actMap.set(a.id, a);
+                    }
+                  });
+                  body.activities.forEach((a: any) => {
+                    if (!a?.id || (a.workspaceId && deletedWsSet.has(a.workspaceId))) return;
+                    const prev = actMap.get(a.id);
+                    actMap.set(a.id, prev ? { ...prev, ...a } : a);
+                  });
+                  sharedCache.activities = Array.from(actMap.values())
+                    .sort((a: any, b: any) => {
+                      const ta = Date.parse(a?.timestamp || '') || 0;
+                      const tb = Date.parse(b?.timestamp || '') || 0;
+                      return tb - ta;
+                    })
+                    .slice(0, 500);
+                }
+              } else if (incomingDeletedWsIds.length > 0) {
+                sharedCache.activities = (sharedCache.activities || []).filter(
+                  (a: any) => a?.id && (!a.workspaceId || !deletedWsSet.has(a.workspaceId))
+                );
+              }
               if (Array.isArray(body.fichas_tecnicas)) sharedCache.fichas_tecnicas = body.fichas_tecnicas;
               if (Array.isArray(body.notifications)) sharedCache.notifications = body.notifications;
               if (Array.isArray(body.clients)) sharedCache.clients = body.clients;

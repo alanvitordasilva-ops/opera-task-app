@@ -17,7 +17,10 @@ import {
   DEFAULT_SUBSCRIPTION_PLANS,
   ClientCompany,
   PaymentStatus,
+  ChecklistItem,
+  ChecklistPatch,
 } from '../types/index.ts';
+import { applyChecklistPatch, reconcileTaskUpdateWithServer } from '../utils/helpers.ts';
 
 const SUPABASE_CONFIG_KEY = 'operatask_supabase_config_v1';
 
@@ -729,47 +732,105 @@ export class SupabaseService {
         return { success: false, projects: [], error: pErr.message };
       }
 
-      const defaultCols: BoardColumn[] = [
-        { id: 'col-backlog', title: 'Backlog', color: '#64748b', order: 0 },
-        { id: 'col-progress', title: 'Em Andamento', color: '#2563eb', order: 1 },
-        { id: 'col-review', title: 'Revisão / QA', color: '#d97706', order: 2 },
-        { id: 'col-done', title: 'Concluído', color: '#059669', order: 3, isCompletedColumn: true },
-      ];
-
-      const parseJsonArray = (val: any): any[] => {
-        if (Array.isArray(val)) return val;
-        if (typeof val === 'string') {
-          try {
-            const parsed = JSON.parse(val);
-            return Array.isArray(parsed) ? parsed : [];
-          } catch {
-            return [];
-          }
-        }
-        return [];
-      };
-
-      const projects: Project[] = (pRows || []).map((row: any) => {
-        const parsedCols = parseJsonArray(row.columns);
-        const parsedMembers = parseJsonArray(row.member_ids);
-        return {
-          id: String(row.id),
-          workspaceId: String(row.workspace_id),
-          name: row.name || 'Quadro Principal',
-          description: row.description || '',
-          color: row.color || '#2563eb',
-          icon: row.icon || 'folder',
-          columns: parsedCols.length > 0 ? parsedCols : defaultCols,
-          memberIds: parsedMembers,
-          isArchived: Boolean(row.is_archived),
-          createdAt: row.created_at || new Date().toISOString(),
-        };
-      });
+      const projects: Project[] = (pRows || []).map((row: any) => this.mapRowToProject(row));
 
       return { success: true, projects };
     } catch (err: any) {
       console.warn('[SupabaseService] Erro geral ao buscar projetos:', err);
       return { success: false, projects: [], error: err.message };
+    }
+  }
+
+  static mapRowToProject(row: any): Project {
+    const defaultCols: BoardColumn[] = [
+      { id: 'col-backlog', title: 'Backlog', color: '#64748b', order: 0 },
+      { id: 'col-progress', title: 'Em Andamento', color: '#2563eb', order: 1 },
+      { id: 'col-review', title: 'Revisão / QA', color: '#d97706', order: 2 },
+      { id: 'col-done', title: 'Concluído', color: '#059669', order: 3, isCompletedColumn: true },
+    ];
+
+    const parseJsonArray = (val: any): any[] => {
+      if (Array.isArray(val)) return val;
+      if (typeof val === 'string') {
+        try {
+          const parsed = JSON.parse(val);
+          return Array.isArray(parsed) ? parsed : [];
+        } catch {
+          return [];
+        }
+      }
+      return [];
+    };
+
+    const parsedCols = parseJsonArray(row?.columns);
+    const parsedMembers = parseJsonArray(row?.member_ids);
+    return {
+      id: String(row?.id || ''),
+      workspaceId: String(row?.workspace_id || ''),
+      name: row?.name || 'Quadro Principal',
+      description: row?.description || '',
+      color: row?.color || '#2563eb',
+      icon: row?.icon || 'folder',
+      columns: parsedCols.length > 0 ? parsedCols : defaultCols,
+      memberIds: parsedMembers,
+      isArchived: Boolean(row?.is_archived),
+      createdAt: row?.created_at || new Date().toISOString(),
+      updatedAt: row?.updated_at || row?.created_at || undefined,
+      version: typeof row?.version === 'number' ? row.version : undefined,
+    };
+  }
+
+  /**
+   * Atualiza EXCLUSIVAMENTE os campos alterados do perfil do usuário em public.profiles
+   */
+  static async updateProfilePartial(
+    userId: string,
+    updates: Partial<User>
+  ): Promise<{ success: boolean; error?: string }> {
+    const client = this.getClient();
+    if (!client) return { success: false, error: 'Supabase não conectado' };
+
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId || '');
+    if (!isUuid) return { success: true };
+
+    try {
+      const payload: Record<string, any> = {};
+      if (updates.name !== undefined) payload.nome = updates.name;
+      if (updates.username !== undefined) payload.username = updates.username;
+      if (updates.email !== undefined) payload.email = updates.email;
+      if (updates.tipo !== undefined) payload.tipo = updates.tipo;
+      if (updates.avatarUrl !== undefined) payload.avatar_url = updates.avatarUrl;
+      else if (updates.avatarColor !== undefined) payload.avatar_url = updates.avatarColor;
+      if (updates.workspaceId !== undefined) payload.workspace_id = updates.workspaceId;
+      if (updates.tenantId !== undefined) payload.tenant_id = updates.tenantId;
+      if (updates.companyId !== undefined) payload.company_id = updates.companyId;
+
+      if (Object.keys(payload).length === 0) {
+        return { success: true };
+      }
+
+      let currentPayload = { ...payload };
+      let lastError: any = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        if (Object.keys(currentPayload).length === 0) return { success: true };
+        const { error } = await client.from('profiles').update(currentPayload).eq('id', userId);
+        if (!error) return { success: true };
+        lastError = error;
+        const badCol = this.extractUnknownColumn(error);
+        if (badCol && badCol in currentPayload) {
+          delete currentPayload[badCol];
+          continue;
+        }
+        break;
+      }
+
+      if (lastError && !lastError.message?.includes('does not exist')) {
+        console.warn('[SupabaseService] Erro ao atualizar perfil parcialmente:', lastError.message);
+        return { success: false, error: lastError.message };
+      }
+      return { success: true };
+    } catch (e: any) {
+      return { success: false, error: e?.message || 'Erro ao atualizar perfil' };
     }
   }
 
@@ -1668,21 +1729,32 @@ export class SupabaseService {
   }
 
   /**
-   * Atualizar uma tarefa existente no Supabase (U do CRUD)
+   * Atualizar uma tarefa existente no Supabase (U do CRUD) enviando EXCLUSIVAMENTE
+   * os campos alterados e protegendo contra sobrescritas por timestamp/versão (`updated_at`).
    */
-  static async updateTask(taskId: string, updates: Partial<Task>): Promise<{ success: boolean; task?: Task; error?: string }> {
+  static async updateTask(
+    taskId: string,
+    updates: Partial<Task>,
+    options?: { expectedUpdatedAt?: string; baseTask?: Partial<Task> }
+  ): Promise<{
+    success: boolean;
+    task?: Task;
+    conflict?: boolean;
+    conflictedFields?: string[];
+    error?: string;
+  }> {
     const client = this.getClient();
     if (!client) {
       return { success: false, error: 'Supabase não está configurado.' };
     }
 
     try {
-      const rowUpdates = this.mapTaskToRow(updates);
-      delete rowUpdates.id; // Garante que o ID não seja alterado
-
-      const runSafeUpdate = async (table: 'cards' | 'tasks'): Promise<{ data: any; error: any }> => {
-        let currentUpdates = { ...rowUpdates };
-        for (let attempt = 0; attempt < 8; attempt++) {
+      const runSafeUpdate = async (
+        table: 'cards' | 'tasks',
+        rowPayload: Record<string, any>
+      ): Promise<{ data: any; error: any }> => {
+        let currentUpdates = { ...rowPayload };
+        for (let attempt = 0; attempt < 10; attempt++) {
           if (Object.keys(currentUpdates).length === 0) {
             return { data: null, error: null };
           }
@@ -1704,14 +1776,79 @@ export class SupabaseService {
         return { data: null, error: { message: 'Falha ao atualizar card no Supabase.' } };
       };
 
-      let { data, error } = await runSafeUpdate('cards');
+      const fetchServerRow = async (): Promise<{ row: any | null; table: 'cards' | 'tasks' }> => {
+        const res = await client.from('cards').select('*').eq('id', taskId).maybeSingle();
+        if (!res.error) return { row: res.data || null, table: 'cards' };
+        if (res.error.code === '42P01' || res.error.message?.includes('does not exist')) {
+          const fallback = await client.from('tasks').select('*').eq('id', taskId).maybeSingle();
+          return { row: fallback.data || null, table: 'tasks' };
+        }
+        return { row: null, table: 'cards' };
+      };
 
-      if (error && (error.code === '42P01' || error.message?.includes('does not exist'))) {
-        const fallback = await runSafeUpdate('tasks');
+      let effectiveUpdates: Partial<Task> = { ...updates };
+      let conflictedFields: string[] = [];
+      let conflictDetected = false;
+      let targetTable: 'cards' | 'tasks' = 'cards';
+
+      // Prevenção de conflitos por timestamp (`updated_at`):
+      // Se o servidor já possui uma edição mais recente que a versão base do cliente,
+      // reconcilia campo a campo e prioriza o dado mais recente do servidor em conflitos no mesmo campo.
+      if (options?.expectedUpdatedAt) {
+        const expectedMs = Date.parse(options.expectedUpdatedAt);
+        if (!Number.isNaN(expectedMs)) {
+          const { row: serverRow, table } = await fetchServerRow();
+          targetTable = table;
+          if (serverRow && serverRow.updated_at) {
+            const serverMs = Date.parse(serverRow.updated_at);
+            if (!Number.isNaN(serverMs) && serverMs > expectedMs + 50) {
+              const serverTask = this.mapRowToTask(serverRow);
+              const reconciled = reconcileTaskUpdateWithServer(
+                effectiveUpdates,
+                serverTask,
+                options.baseTask
+              );
+              conflictedFields = reconciled.conflictedFields;
+              conflictDetected = conflictedFields.length > 0;
+
+              const safeKeys = Object.keys(reconciled.safeUpdatesToApply);
+              if (safeKeys.length === 0) {
+                // Todos os campos alterados localmente colidiram com edições mais recentes no servidor:
+                // não sobrescreve o servidor e retorna a versão autoritativa mais nova.
+                return {
+                  success: true,
+                  task: serverTask,
+                  conflict: conflictDetected,
+                  conflictedFields,
+                };
+              }
+
+              effectiveUpdates = {
+                ...reconciled.safeUpdatesToApply,
+                updatedAt: new Date(Math.max(Date.now(), serverMs + 1)).toISOString(),
+              };
+            }
+          }
+        }
+      }
+
+      const rowUpdates = this.mapTaskToRow(effectiveUpdates);
+      delete rowUpdates.id; // Garante que o ID nunca seja alterado
+
+      // Garante que existe ao menos um campo real além de updated_at para enviar
+      const meaningfulKeys = Object.keys(rowUpdates).filter((k) => k !== 'updated_at');
+      if (meaningfulKeys.length === 0) {
+        return { success: true, conflict: conflictDetected, conflictedFields };
+      }
+
+      let { data, error } = await runSafeUpdate(targetTable, rowUpdates);
+
+      if (targetTable === 'cards' && error && (error.code === '42P01' || error.message?.includes('does not exist'))) {
+        const fallback = await runSafeUpdate('tasks', rowUpdates);
         data = fallback.data;
         error = fallback.error;
-      } else if (!error) {
-        runSafeUpdate('tasks').catch(() => {});
+      } else if (!error && targetTable === 'cards') {
+        runSafeUpdate('tasks', rowUpdates).catch(() => {});
       }
 
       if (error) {
@@ -1720,10 +1857,140 @@ export class SupabaseService {
       }
 
       const updated = data ? this.mapRowToTask(data) : undefined;
-      return { success: true, task: updated };
+      return {
+        success: true,
+        task: updated,
+        conflict: conflictDetected,
+        conflictedFields,
+      };
     } catch (err: any) {
       console.error('[Supabase CRUD] Exceção ao atualizar tarefa:', err);
       return { success: false, error: err.message };
+    }
+  }
+
+  /**
+   * Mutação isolada de um único item da checklist (por ID do item).
+   * Tenta RPC atômica no Postgres (`patch_card_checklist_item`) e, se não instalada,
+   * realiza leitura-mesclagem-gravação enviando EXCLUSIVAMENTE `checklist` e `updated_at`,
+   * impedindo que dois usuários marcando itens diferentes sobrescrevam o progresso um do outro.
+   */
+  static async patchTaskChecklistItem(
+    taskId: string,
+    patch: ChecklistPatch
+  ): Promise<{ success: boolean; task?: Task; checklist?: ChecklistItem[]; error?: string }> {
+    const client = this.getClient();
+    if (!client) {
+      return { success: false, error: 'Supabase não está configurado.' };
+    }
+
+    const nowIso = patch.updatedAt || new Date().toISOString();
+
+    try {
+      // 1. Tenta RPC atômica no servidor (se o usuário executou o SQL atualizado)
+      try {
+        const rpcRes = await client.rpc('patch_card_checklist_item', {
+          p_card_id: taskId,
+          p_op: patch.op,
+          p_item_id: patch.itemId,
+          p_title: patch.title ?? patch.item?.title ?? null,
+          p_is_completed:
+            typeof patch.isCompleted === 'boolean'
+              ? patch.isCompleted
+              : typeof patch.item?.isCompleted === 'boolean'
+              ? patch.item.isCompleted
+              : null,
+          p_updated_at: nowIso,
+        });
+        if (!rpcRes.error && rpcRes.data) {
+          const row = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+          if (row && row.id) {
+            const mapped = this.mapRowToTask(row);
+            return { success: true, task: mapped, checklist: mapped.checklist };
+          }
+        }
+      } catch {
+        // RPC opcional ausente: prossegue com read-merge-write isolado por item ID
+      }
+
+      // 2. Read-merge-write isolado: lê apenas `checklist` e `updated_at` atuais do servidor
+      let table: 'cards' | 'tasks' = 'cards';
+      let selectRes = await client
+        .from('cards')
+        .select('id, checklist, updated_at')
+        .eq('id', taskId)
+        .maybeSingle();
+
+      if (
+        selectRes.error &&
+        (selectRes.error.code === '42P01' || selectRes.error.message?.includes('does not exist'))
+      ) {
+        table = 'tasks';
+        selectRes = await client
+          .from('tasks')
+          .select('id, checklist, updated_at')
+          .eq('id', taskId)
+          .maybeSingle();
+      }
+
+      if (selectRes.error) {
+        return { success: false, error: selectRes.error.message };
+      }
+
+      if (!selectRes.data) {
+        return { success: false, error: 'Card não encontrado no servidor.' };
+      }
+
+      const rawChecklist = selectRes.data.checklist;
+      const serverChecklist: ChecklistItem[] = Array.isArray(rawChecklist)
+        ? rawChecklist
+        : typeof rawChecklist === 'string'
+        ? (() => {
+            try {
+              const p = JSON.parse(rawChecklist);
+              return Array.isArray(p) ? p : [];
+            } catch {
+              return [];
+            }
+          })()
+        : [];
+
+      const nextChecklist = applyChecklistPatch(serverChecklist, { ...patch, updatedAt: nowIso });
+      const serverMs = selectRes.data.updated_at ? Date.parse(selectRes.data.updated_at) : 0;
+      const nextUpdatedAt = new Date(
+        Math.max(Date.now(), Number.isNaN(serverMs) ? 0 : serverMs + 1)
+      ).toISOString();
+
+      // Envia EXCLUSIVAMENTE `checklist` e `updated_at`
+      const { data, error } = await client
+        .from(table)
+        .update({ checklist: nextChecklist, updated_at: nextUpdatedAt })
+        .eq('id', taskId)
+        .select()
+        .maybeSingle();
+
+      if (error) {
+        console.warn('[Supabase CRUD] Erro ao aplicar patch isolado no checklist:', error.message);
+        return { success: false, error: error.message };
+      }
+
+      if (table === 'cards') {
+        client
+          .from('tasks')
+          .update({ checklist: nextChecklist, updated_at: nextUpdatedAt })
+          .eq('id', taskId)
+          .then(() => {}, () => {});
+      }
+
+      const mapped = data ? this.mapRowToTask(data) : undefined;
+      return {
+        success: true,
+        task: mapped,
+        checklist: mapped?.checklist || nextChecklist,
+      };
+    } catch (err: any) {
+      console.error('[Supabase CRUD] Exceção ao aplicar patch no checklist:', err);
+      return { success: false, error: err?.message || 'Erro ao atualizar checklist' };
     }
   }
 
@@ -2389,6 +2656,113 @@ BEGIN
 
   DROP POLICY IF EXISTS "Tags all policy" ON public.tags;
   CREATE POLICY "Tags all policy" ON public.tags FOR ALL USING (true) WITH CHECK (true);
+END $$;
+
+-- 9. Função RPC atômica para edição concorrente de itens de checklist por ID
+CREATE OR REPLACE FUNCTION public.patch_card_checklist_item(
+  p_card_id TEXT,
+  p_op TEXT,
+  p_item_id TEXT,
+  p_title TEXT DEFAULT NULL,
+  p_is_completed BOOLEAN DEFAULT NULL,
+  p_updated_at TIMESTAMPTZ DEFAULT NOW()
+)
+RETURNS SETOF public.cards AS $$
+DECLARE
+  v_checklist JSONB;
+  v_next JSONB;
+  v_now TIMESTAMPTZ := COALESCE(p_updated_at, NOW());
+BEGIN
+  SELECT COALESCE(checklist, '[]'::jsonb) INTO v_checklist
+  FROM public.cards
+  WHERE id = p_card_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  IF p_op = 'add' THEN
+    v_next := v_checklist || jsonb_build_array(
+      jsonb_build_object(
+        'id', p_item_id,
+        'title', COALESCE(p_title, ''),
+        'isCompleted', COALESCE(p_is_completed, FALSE),
+        'updatedAt', v_now
+      )
+    );
+  ELSIF p_op = 'delete' THEN
+    SELECT COALESCE(jsonb_agg(elem), '[]'::jsonb) INTO v_next
+    FROM jsonb_array_elements(v_checklist) elem
+    WHERE elem->>'id' <> p_item_id;
+  ELSIF p_op = 'toggle' THEN
+    SELECT COALESCE(jsonb_agg(
+      CASE
+        WHEN elem->>'id' = p_item_id THEN
+          elem || jsonb_build_object(
+            'isCompleted', COALESCE(p_is_completed, NOT COALESCE((elem->>'isCompleted')::boolean, FALSE)),
+            'updatedAt', v_now
+          )
+        ELSE elem
+      END
+    ), '[]'::jsonb) INTO v_next
+    FROM jsonb_array_elements(v_checklist) elem;
+  ELSIF p_op = 'update' THEN
+    SELECT COALESCE(jsonb_agg(
+      CASE
+        WHEN elem->>'id' = p_item_id THEN
+          elem || jsonb_build_object(
+            'title', COALESCE(p_title, elem->>'title'),
+            'isCompleted', COALESCE(p_is_completed, COALESCE((elem->>'isCompleted')::boolean, FALSE)),
+            'updatedAt', v_now
+          )
+        ELSE elem
+      END
+    ), '[]'::jsonb) INTO v_next
+    FROM jsonb_array_elements(v_checklist) elem;
+  ELSE
+    v_next := v_checklist;
+  END IF;
+
+  RETURN QUERY
+  UPDATE public.cards
+  SET checklist = v_next,
+      updated_at = GREATEST(NOW(), COALESCE(updated_at, NOW()) + interval '1 millisecond')
+  WHERE id = p_card_id
+  RETURNING *;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- 10. Habilitar Supabase Realtime nas tabelas operacionais
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.cards;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.tasks;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.projects;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.workspaces;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.workspace_members;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.profiles;
+EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 `;
   }

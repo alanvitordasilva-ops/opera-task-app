@@ -280,7 +280,7 @@ export const MasterPlansTab: React.FC<MasterPlansTabProps> = ({ onShowToast }) =
                         <X className="w-3.5 h-3.5 text-slate-400 dark:text-slate-600 shrink-0" />
                       )}
                       <span className={plan.modules.unlimitedFichas ? 'font-medium' : 'text-slate-400 line-through'}>
-                        Fichas Técnicas Ilimitadas
+                        Fichas de Requisição Ilimitadas
                       </span>
                     </div>
 
@@ -582,7 +582,7 @@ export const MasterPlansTab: React.FC<MasterPlansTabProps> = ({ onShowToast }) =
                     />
                     <div>
                       <span className="font-semibold text-slate-900 dark:text-slate-100 block">
-                        Fichas Técnicas com Custos
+                        Fichas de Requisição com Custos
                       </span>
                       <span className="text-[10px] text-slate-500">Cálculo de custos e receitas</span>
                     </div>

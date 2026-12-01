@@ -14,6 +14,7 @@ import {
   Notification,
   ClientCompany,
   SupportModeState,
+  ChecklistPatch,
 } from './types/index.ts';
 import { StorageService } from './services/storage.ts';
 import { SupabaseService } from './services/supabaseService.ts';
@@ -39,6 +40,9 @@ import {
   getDeletedWorkspaceIds,
   buildUniqueTaskId,
   filterActiveTasksForProjects,
+  mergeActivityLists,
+  diffObjectFields,
+  applyChecklistPatch,
 } from './utils/helpers.ts';
 import { SplashScreen } from './components/SplashScreen.tsx';
 import { RegisterUserModal } from './components/RegisterUserModal.tsx';
@@ -351,6 +355,9 @@ export default function App() {
     setTasks((prev) => [...prev, ...sampleTasks]);
     setSelectedProjectId(project.id);
     setViewMode('kanban');
+    recordActivity(`criou o quadro demonstrativo "${project.name}"`, undefined, project.id, undefined, {
+      workspaceId: currentWorkspace.id,
+    });
     showToast({
       type: 'success',
       message: 'Quadro demonstrativo criado com sucesso! Explore os cards e as colunas.',
@@ -426,10 +433,30 @@ export default function App() {
   };
 
   const handleUpdateUser = (updatedUser: User) => {
-    const updatedUsers = users.map((u) => (u.id === updatedUser.id ? updatedUser : u));
+    const existing = users.find((u) => u.id === updatedUser.id);
+    const partialUserDiff = existing
+      ? diffObjectFields<User>(existing, updatedUser, [
+          'name',
+          'username',
+          'email',
+          'title',
+          'avatarColor',
+          'avatarUrl',
+          'phone',
+          'bio',
+          'password',
+          'tipo',
+          'workspaceId',
+          'workspaceIds',
+          'status',
+          'isActive',
+        ])
+      : updatedUser;
+
+    const updatedUsers = users.map((u) => (u.id === updatedUser.id ? { ...u, ...partialUserDiff } : u));
     setUsers(updatedUsers);
-    setCurrentUser(updatedUser);
-    StorageService.saveUsers(updatedUsers, true, { action: 'update_user', targetId: updatedUser.id });
+    setCurrentUser((prev) => (prev.id === updatedUser.id ? { ...prev, ...partialUserDiff } : prev));
+    StorageService.updateUserProfileAsync(updatedUser.id, partialUserDiff);
     StorageService.setCurrentUserId(updatedUser.id);
   };
 
@@ -562,7 +589,7 @@ export default function App() {
       setClients(freshClients);
       setTasks((prev) => mergeTaskLists(prev, freshTasks, getDeletedTaskIds()));
       setTags(freshTags);
-      setActivities(freshActivities);
+      setActivities((prev) => mergeActivityLists(prev, freshActivities, getDeletedWorkspaceIds(), 500));
       setNotifications(freshNotifications);
 
       // Nunca sobrescreve o usuário ou workspace antes da autenticação ou com referência desatualizada de closure
@@ -594,25 +621,34 @@ export default function App() {
     fetchLatestServerState();
   }, []);
 
-  // Recarregar projetos e tarefas da nuvem do Supabase ao trocar de Workspace
+  // Configura subscrição Realtime filtrada pelo workspace/quadro ativo com limpeza obrigatória ao trocar/desmontar
+  // e recarrega os dados mais recentes da nuvem do Supabase
   useEffect(() => {
-    if (currentWorkspace?.id) {
-      if (SupabaseService.isConfigured()) {
-        StorageService.fetchProjectsCloud(currentWorkspace.id).then((res) => {
-          if (res.success && Array.isArray(res.projects) && res.projects.length > 0) {
-            remoteSyncSkipRef.current.projects = true;
-            setProjects(StorageService.getProjects());
-          }
-        });
-        StorageService.fetchTasksCloud(currentWorkspace.id).then((res) => {
-          if (res.success && Array.isArray(res.tasks)) {
-            remoteSyncSkipRef.current.tasks = true;
-            setTasks((prev) => mergeTaskLists(prev, res.tasks, getDeletedTaskIds()));
-          }
-        });
-      }
+    const wsId = currentWorkspace?.id || null;
+    const activeBoardId = selectedProjectId && selectedProjectId !== 'all' ? selectedProjectId : null;
+
+    RealtimeService.setActiveScope(wsId, activeBoardId);
+
+    if (wsId && SupabaseService.isConfigured()) {
+      StorageService.fetchProjectsCloud(wsId).then((res) => {
+        if (res.success && Array.isArray(res.projects) && res.projects.length > 0) {
+          remoteSyncSkipRef.current.projects = true;
+          setProjects(StorageService.getProjects());
+        }
+      });
+      StorageService.fetchTasksCloud(wsId, activeBoardId || undefined).then((res) => {
+        if (res.success && Array.isArray(res.tasks)) {
+          remoteSyncSkipRef.current.tasks = true;
+          setTasks((prev) => mergeTaskLists(prev, res.tasks, getDeletedTaskIds()));
+        }
+      });
     }
-  }, [currentWorkspace?.id]);
+
+    return () => {
+      // Limpeza garantida ao trocar de workspace/board ou desmontar para evitar canais duplicados
+      RealtimeService.cleanupSupabaseChannel();
+    };
+  }, [currentWorkspace?.id, selectedProjectId]);
 
   // Detecção de retorno do Stripe Checkout (?checkout_success=true ou ?checkout_canceled=true)
   useEffect(() => {
@@ -759,9 +795,11 @@ export default function App() {
             setIsTaskModalOpen(false);
             return null;
           }
-          if (isTaskModalOpenRef.current) return currentOpen;
           const fresh = filteredIncoming.find((t) => t.id === currentOpen.id);
-          return fresh || currentOpen;
+          if (!fresh) return currentOpen;
+          // Permite reconciliação transparente em tempo real dentro do TaskModal sem sobrescrever campos em edição ativa
+          if (JSON.stringify(fresh) === JSON.stringify(currentOpen)) return currentOpen;
+          return fresh;
         });
       }
     });
@@ -887,16 +925,24 @@ export default function App() {
       }
     });
 
-    // Sincronização de Atividades
-    const unsubActivities = RealtimeService.subscribe('activities', (incomingActivities: WorkspaceActivity[]) => {
-      if (Array.isArray(incomingActivities)) {
-        setActivities((prev) => {
-          if (JSON.stringify(prev) === JSON.stringify(incomingActivities)) return prev;
-          remoteSyncSkipRef.current.activities = true;
-          return incomingActivities;
-        });
+    // Sincronização de Atividades (mesclagem não-destrutiva para nunca perder registros do workspace)
+    const unsubActivities = RealtimeService.subscribe(
+      'activities',
+      (incomingActivities: WorkspaceActivity[], meta) => {
+        if (Array.isArray(incomingActivities)) {
+          const action = String(meta?.action || '');
+          const isAuthoritativeReset = action.includes('reset') || action.includes('replace');
+          setActivities((prev) => {
+            const next = isAuthoritativeReset
+              ? incomingActivities
+              : mergeActivityLists(prev, incomingActivities, getDeletedWorkspaceIds(), 500);
+            if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
+            remoteSyncSkipRef.current.activities = true;
+            return next;
+          });
+        }
       }
-    });
+    );
 
     // Sincronização de Notificações
     const unsubNotifications = RealtimeService.subscribe('notifications', (incomingNotifications: Notification[]) => {
@@ -914,6 +960,14 @@ export default function App() {
       // Listener ativo para manter o canal de fichas técnicas aquecido em todos os dispositivos
     });
 
+    // Feedback visual discreto quando um conflito de edição simultânea é reconciliado pelo servidor
+    const unsubConflict = RealtimeService.onConflict((conflictEvent) => {
+      showToast({
+        type: 'info',
+        message: conflictEvent.message || 'Card atualizado com a versão mais recente da equipe.',
+      });
+    });
+
     return () => {
       unsubTasks();
       unsubProjects();
@@ -924,6 +978,7 @@ export default function App() {
       unsubActivities();
       unsubNotifications();
       unsubFichas();
+      unsubConflict();
     };
   }, []);
 
@@ -1312,6 +1367,24 @@ export default function App() {
     );
   }, [tasks, currentWorkspace.id, activeProject]);
 
+  // Atividades estritamente filtradas ao Workspace ativo (ordenadas da mais recente para a mais antiga)
+  const workspaceActivities = useMemo(() => {
+    const wsProjectIds = new Set(
+      projects.filter((p) => p && p.workspaceId === currentWorkspace.id).map((p) => p.id)
+    );
+    const getTs = (a: WorkspaceActivity) => {
+      const parsed = Date.parse(a.timestamp || '');
+      return Number.isNaN(parsed) ? 0 : parsed;
+    };
+    return activities
+      .filter((act) => {
+        if (!act || !act.id) return false;
+        if (act.workspaceId) return act.workspaceId === currentWorkspace.id;
+        return Boolean(act.projectId && wsProjectIds.has(act.projectId));
+      })
+      .sort((a, b) => getTs(b) - getTs(a));
+  }, [activities, projects, currentWorkspace.id]);
+
   // Título e subtítulo do cabeçalho
   const headerDetails = useMemo(() => {
     if (viewMode === 'archived') {
@@ -1350,7 +1423,7 @@ export default function App() {
     if (viewMode === 'activity_feed') {
       return {
         title: 'Atividades Recentes',
-        subtitle: 'Histórico cronológico e colaborativo da equipe',
+        subtitle: `${workspaceActivities.length} ${workspaceActivities.length === 1 ? 'atividade registrada' : 'atividades registradas'} em ${currentWorkspace.name}`,
       };
     }
 
@@ -1368,21 +1441,68 @@ export default function App() {
       title: currentWorkspace.name,
       subtitle: `${workspaceTasks.length} cards no workspace`,
     };
-  }, [viewMode, myTasksCount, workspaceMembers, workspaceProjects, activeProject, workspaceTasks, stockWorkspaceTasks, archivedWorkspaceTasks, currentWorkspace]);
+  }, [viewMode, myTasksCount, workspaceMembers, workspaceProjects, workspaceActivities.length, activeProject, workspaceTasks, stockWorkspaceTasks, archivedWorkspaceTasks, currentWorkspace]);
 
   // Auditoria e Atividade Helper
-  const recordActivity = (action: string, taskTitle?: string, projectId?: string, taskId?: string) => {
+  const recordActivity = (
+    action: string,
+    taskTitle?: string,
+    projectId?: string,
+    taskId?: string,
+    options?: {
+      workspaceId?: string;
+      details?: string;
+      dedupeWindowMs?: number;
+    }
+  ) => {
+    const relatedProject = projectId ? projects.find((p) => p.id === projectId) : undefined;
+    const resolvedWorkspaceId =
+      options?.workspaceId ||
+      relatedProject?.workspaceId ||
+      currentWorkspaceRef.current?.id ||
+      currentWorkspace.id;
+    const actor = currentUserRef.current || currentUser;
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+
     const newAct: WorkspaceActivity = {
-      id: `act-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-      workspaceId: currentWorkspace.id,
+      id: `act-${nowMs}-${Math.random().toString(36).substring(2, 7)}`,
+      workspaceId: resolvedWorkspaceId,
       projectId,
       taskId,
       taskTitle,
-      userId: currentUser.id,
+      userId: actor.id,
+      userName: actor.name,
       action,
-      timestamp: new Date().toISOString(),
+      details: options?.details,
+      timestamp: nowIso,
     };
-    setActivities((prev) => [newAct, ...prev.slice(0, 99)]);
+
+    setActivities((prev) => {
+      // Evita spam consecutivo de edições rápidas do mesmo card/ação (ex: auto-save enquanto digita)
+      if (options?.dedupeWindowMs && options.dedupeWindowMs > 0 && prev.length > 0) {
+        const recentIdx = prev.findIndex(
+          (item) =>
+            item.workspaceId === newAct.workspaceId &&
+            item.userId === newAct.userId &&
+            item.action === newAct.action &&
+            item.taskId === newAct.taskId &&
+            item.projectId === newAct.projectId &&
+            nowMs - (Date.parse(item.timestamp || '') || 0) <= options.dedupeWindowMs!
+        );
+        if (recentIdx !== -1) {
+          const updated = [...prev];
+          updated[recentIdx] = {
+            ...updated[recentIdx],
+            taskTitle: newAct.taskTitle || updated[recentIdx].taskTitle,
+            details: newAct.details || updated[recentIdx].details,
+            timestamp: nowIso,
+          };
+          return updated.sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
+        }
+      }
+      return [newAct, ...prev].slice(0, 500);
+    });
   };
 
   // Notificações Helper
@@ -1426,7 +1546,7 @@ export default function App() {
     const isCompleted = targetProject?.columns.find((c) => c.id === colId)?.isCompletedColumn || false;
 
     if (taskData.id) {
-      // Edição de tarefa existente (U do CRUD Supabase)
+      // Edição parcial (campo a campo) de tarefa existente (U do CRUD Supabase)
       const existingTask =
         tasksRef.current.find((t) => t.id === taskData.id) ||
         tasks.find((t) => t.id === taskData.id);
@@ -1443,12 +1563,33 @@ export default function App() {
         }
       }
 
+      // Monta exclusivamente os campos que realmente foram enviados e alterados
+      const candidateFields: Partial<Task> = { ...taskData };
+      delete candidateFields.id;
+
+      if (taskData.projectId !== undefined) {
+        candidateFields.projectId = projId;
+      }
+      if (taskData.columnId !== undefined) {
+        candidateFields.columnId = colId;
+        candidateFields.isCompleted = isCompleted;
+        if (isCompleted && !existingTask?.isCompleted) {
+          candidateFields.completedAt = new Date().toISOString();
+        } else if (!isCompleted && existingTask?.isCompleted) {
+          candidateFields.completedAt = null;
+        }
+      }
+
+      const partialDiff: Partial<Task> = existingTask
+        ? diffObjectFields<Task>(existingTask, candidateFields)
+        : candidateFields;
+
+      if (existingTask && Object.keys(partialDiff).length === 0) {
+        return;
+      }
+
       const updatedFields: Partial<Task> = {
-        ...taskData,
-        projectId: projId,
-        columnId: colId,
-        isCompleted,
-        completedAt: isCompleted && !existingTask?.isCompleted ? new Date().toISOString() : existingTask?.completedAt,
+        ...partialDiff,
         updatedAt: new Date().toISOString(),
       };
 
@@ -1465,16 +1606,16 @@ export default function App() {
           if (t.id !== taskData.id) return t;
 
           // Detectar novos responsáveis para notificação
-          if (taskData.assigneeIds) {
-            taskData.assigneeIds.forEach((uid) => {
+          if (partialDiff.assigneeIds) {
+            partialDiff.assigneeIds.forEach((uid) => {
               if (!t.assigneeIds.includes(uid)) {
                 sendNotification(
                   uid,
                   'assigned',
                   'Nova tarefa atribuída a você',
-                  `${currentUser.name} atribuiu você à tarefa "${taskData.title || t.title}"`,
+                  `${currentUser.name} atribuiu você à tarefa "${partialDiff.title || t.title}"`,
                   t.id,
-                  projId
+                  partialDiff.projectId || t.projectId
                 );
               }
             });
@@ -1487,9 +1628,212 @@ export default function App() {
         });
       });
 
-      // Persistência assíncrona na nuvem do Supabase (com fallback upsert caso ainda não exista remotamente)
-      StorageService.updateTaskAsync(taskData.id, updatedFields, mergedSnapshot);
-      recordActivity('atualizou os detalhes da tarefa', taskData.title || existingTask?.title, projId, taskData.id);
+      // Mantém taskToEdit sincronizado com a mutação local
+      if (mergedSnapshot) {
+        setTaskToEdit((curr) => (curr && curr.id === taskData.id ? mergedSnapshot : curr));
+      }
+
+      // Persistência parcial assíncrona no Supabase com controle de conflito por updatedAt
+      StorageService.updateTaskAsync(taskData.id, updatedFields, mergedSnapshot, {
+        expectedUpdatedAt: existingTask?.updatedAt,
+        baseTask: existingTask,
+      });
+
+      // Registrar atividade específica conforme o que realmente mudou no card (evita spam de auto-save e duplicatas)
+      const resolvedTitle = taskData.title || existingTask?.title || 'Tarefa';
+      const resolvedWsId = existingTask?.workspaceId || targetProject?.workspaceId || currentWorkspace.id;
+
+      if (!existingTask) {
+        recordActivity('atualizou os detalhes da tarefa', resolvedTitle, projId, taskData.id, {
+          workspaceId: resolvedWsId,
+          dedupeWindowMs: 10000,
+        });
+      } else {
+        const loggedActions: Array<{ action: string; details?: string; dedupeWindowMs?: number }> = [];
+
+        // 1. Movimentação para/do Estoque
+        if (typeof taskData.isInStock === 'boolean' && taskData.isInStock !== Boolean(existingTask.isInStock)) {
+          loggedActions.push({
+            action: taskData.isInStock ? 'enviou o card para o estoque' : 'retirou o card do estoque',
+          });
+        }
+
+        // 2. Registro de Produção na Ficha de Requisição
+        const prevProdLen = existingTask.productionRecords?.length || 0;
+        const nextProdLen =
+          taskData.productionRecords !== undefined ? taskData.productionRecords.length : prevProdLen;
+        if (nextProdLen > prevProdLen && taskData.productionRecords) {
+          const latestProd = taskData.productionRecords[0];
+          const prodDetails = latestProd
+            ? `${latestProd.nomeItem || 'Item'} · ${latestProd.quantidadeDesejada} ${latestProd.unidadeProducao || ''}`.trim()
+            : undefined;
+          loggedActions.push({
+            action: 'registrou produção na Ficha de Requisição da tarefa',
+            details: prodDetails,
+          });
+        }
+
+        // 3. Ficha de Requisição adicionada / editada / removida
+        if (taskData.fichaTecnica !== undefined) {
+          const prevFichaStr = JSON.stringify(existingTask.fichaTecnica || null);
+          const nextFichaStr = JSON.stringify(taskData.fichaTecnica || null);
+          if (prevFichaStr !== nextFichaStr) {
+            if (!existingTask.fichaTecnica && taskData.fichaTecnica) {
+              loggedActions.push({
+                action: 'adicionou a Ficha de Requisição na tarefa',
+                details: taskData.fichaTecnica.nomeItem || undefined,
+              });
+            } else if (existingTask.fichaTecnica && !taskData.fichaTecnica) {
+              loggedActions.push({
+                action: 'removeu a Ficha de Requisição da tarefa',
+              });
+            } else {
+              loggedActions.push({
+                action: 'atualizou a Ficha de Requisição da tarefa',
+                details: taskData.fichaTecnica?.nomeItem || undefined,
+                dedupeWindowMs: 8000,
+              });
+            }
+          }
+        }
+
+        // 4. Mudança de projeto ou coluna dentro do modal
+        if (projId !== existingTask.projectId) {
+          loggedActions.push({
+            action: `moveu a tarefa para o projeto "${targetProject?.name || 'Outro projeto'}"`,
+          });
+        } else if (colId !== existingTask.columnId) {
+          const targetCol = targetProject?.columns.find((c) => c.id === colId);
+          loggedActions.push({
+            action: `moveu a tarefa para "${targetCol?.title || 'outra coluna'}"`,
+          });
+        }
+
+        // 5. Checklist (item concluído, reaberto, adicionado, removido)
+        if (taskData.checklist !== undefined) {
+          const prevChecklist = existingTask.checklist || [];
+          const nextChecklist = taskData.checklist || [];
+          if (JSON.stringify(prevChecklist) !== JSON.stringify(nextChecklist)) {
+            if (nextChecklist.length > prevChecklist.length) {
+              const prevIds = new Set(prevChecklist.map((c) => c.id));
+              const added = nextChecklist.find((c) => !prevIds.has(c.id));
+              loggedActions.push({
+                action: 'adicionou item ao checklist da tarefa',
+                details: added?.title,
+              });
+            } else if (nextChecklist.length < prevChecklist.length) {
+              loggedActions.push({
+                action: 'removeu item do checklist da tarefa',
+              });
+            } else {
+              const toggled = nextChecklist.find((c) => {
+                const old = prevChecklist.find((p) => p.id === c.id);
+                return old && old.isCompleted !== c.isCompleted;
+              });
+              if (toggled) {
+                loggedActions.push({
+                  action: toggled.isCompleted
+                    ? 'concluiu item do checklist na tarefa'
+                    : 'reabriu item do checklist na tarefa',
+                  details: toggled.title,
+                });
+              } else {
+                loggedActions.push({
+                  action: 'atualizou o checklist da tarefa',
+                  dedupeWindowMs: 8000,
+                });
+              }
+            }
+          }
+        }
+
+        // 6. Anexos
+        if (taskData.attachments !== undefined) {
+          const prevAtt = existingTask.attachments || [];
+          const nextAtt = taskData.attachments || [];
+          if (nextAtt.length > prevAtt.length) {
+            const prevIds = new Set(prevAtt.map((a) => a.id));
+            const added = nextAtt.find((a) => !prevIds.has(a.id));
+            loggedActions.push({
+              action: 'adicionou anexo na tarefa',
+              details: added?.name,
+            });
+          } else if (nextAtt.length < prevAtt.length) {
+            loggedActions.push({
+              action: 'removeu anexo da tarefa',
+            });
+          }
+        }
+
+        // 7. Comentário removido (comentário adicionado já é registrado por handleAddComment)
+        const prevCommentsLen = existingTask.comments?.length || 0;
+        const nextCommentsLen =
+          taskData.comments !== undefined ? taskData.comments.length : prevCommentsLen;
+        if (nextCommentsLen < prevCommentsLen) {
+          loggedActions.push({
+            action: 'removeu um comentário da tarefa',
+          });
+        }
+
+        // 8. Responsáveis
+        if (taskData.assigneeIds !== undefined) {
+          const prevAssignees = [...(existingTask.assigneeIds || [])].sort().join(',');
+          const nextAssignees = [...(taskData.assigneeIds || [])].sort().join(',');
+          if (prevAssignees !== nextAssignees) {
+            loggedActions.push({
+              action: 'atualizou os responsáveis da tarefa',
+              dedupeWindowMs: 6000,
+            });
+          }
+        }
+
+        // 9. Alterações de metadados (título, descrição, prazo, prioridade, tags, cor)
+        const titleChanged =
+          taskData.title !== undefined && taskData.title.trim() !== (existingTask.title || '').trim();
+        const descChanged =
+          taskData.description !== undefined &&
+          (taskData.description || '').trim() !== (existingTask.description || '').trim();
+        const dueChanged =
+          taskData.dueDate !== undefined && (taskData.dueDate || '') !== (existingTask.dueDate || '');
+        const priorityChanged =
+          taskData.priority !== undefined &&
+          (taskData.priority || 'none') !== (existingTask.priority || 'none');
+        const tagsChanged =
+          taskData.tags !== undefined &&
+          JSON.stringify((existingTask.tags || []).map((t) => t.id).sort()) !==
+            JSON.stringify((taskData.tags || []).map((t) => t.id).sort());
+        const colorChanged =
+          taskData.frameColor !== undefined &&
+          (taskData.frameColor || '') !== (existingTask.frameColor || '');
+
+        if (loggedActions.length === 0) {
+          if (dueChanged && !titleChanged && !descChanged && !priorityChanged && !tagsChanged) {
+            loggedActions.push({
+              action: taskData.dueDate ? 'definiu o prazo da tarefa' : 'removeu o prazo da tarefa',
+              details: taskData.dueDate ? formatDueDatePTBR(taskData.dueDate).fullText : undefined,
+              dedupeWindowMs: 6000,
+            });
+          } else if (priorityChanged && !titleChanged && !descChanged && !dueChanged && !tagsChanged) {
+            loggedActions.push({
+              action: 'alterou a prioridade da tarefa',
+              dedupeWindowMs: 6000,
+            });
+          } else if (titleChanged || descChanged || dueChanged || priorityChanged || tagsChanged || colorChanged) {
+            loggedActions.push({
+              action: 'atualizou os detalhes da tarefa',
+              dedupeWindowMs: 10000,
+            });
+          }
+        }
+
+        loggedActions.forEach((entry) => {
+          recordActivity(entry.action, resolvedTitle, projId, taskData.id, {
+            workspaceId: resolvedWsId,
+            details: entry.details,
+            dedupeWindowMs: entry.dedupeWindowMs,
+          });
+        });
+      }
     } else {
       // Criação de nova tarefa (C do CRUD Supabase)
       const newTaskId = buildUniqueTaskId('task');
@@ -1535,7 +1879,9 @@ export default function App() {
 
       // Criação assíncrona na nuvem do Supabase
       StorageService.createTaskAsync(newTask);
-      recordActivity('criou a nova tarefa', newTask.title, projId, newTaskId);
+      recordActivity('criou a nova tarefa', newTask.title, projId, newTaskId, {
+        workspaceId: newTask.workspaceId,
+      });
 
       // Notificar membros atribuídos
       if (newTask.assigneeIds) {
@@ -1552,6 +1898,84 @@ export default function App() {
           );
         });
       }
+    }
+  };
+
+  /**
+   * Mutação atômica/isolada por ID de item de checklist.
+   * Impede que dois usuários marcando ou editando itens diferentes do mesmo cartão
+   * sobrescrevam o progresso um do outro.
+   */
+  const handlePatchChecklistItem = (taskId: string, patch: ChecklistPatch) => {
+    const existingTask =
+      tasksRef.current.find((t) => t.id === taskId) || tasks.find((t) => t.id === taskId);
+    if (!existingTask) return;
+
+    const nowIso = patch.updatedAt || new Date().toISOString();
+    const normalizedPatch: ChecklistPatch = {
+      ...patch,
+      updatedAt: nowIso,
+    };
+    const previousItem = (existingTask.checklist || []).find((i) => i.id === patch.itemId);
+
+    setTasks((prev) =>
+      prev.map((t) =>
+        t.id === taskId
+          ? {
+              ...t,
+              checklist: applyChecklistPatch(t.checklist, normalizedPatch),
+              updatedAt: nowIso,
+            }
+          : t
+      )
+    );
+
+    setTaskToEdit((prev) =>
+      prev && prev.id === taskId
+        ? {
+            ...prev,
+            checklist: applyChecklistPatch(prev.checklist, normalizedPatch),
+            updatedAt: nowIso,
+          }
+        : prev
+    );
+
+    // Persiste isoladamente no backend + Supabase (RPC atômico ou read-merge-write)
+    StorageService.patchTaskChecklistItemAsync(taskId, normalizedPatch);
+
+    // Registro preciso no feed de atividades
+    const targetTitle = existingTask.title || 'Tarefa';
+    const targetProjId = existingTask.projectId;
+    const targetWsId = existingTask.workspaceId || currentWorkspace?.id;
+    if (patch.op === 'toggle') {
+      recordActivity(
+        patch.isCompleted
+          ? 'concluiu item do checklist na tarefa'
+          : 'reabriu item do checklist na tarefa',
+        targetTitle,
+        targetProjId,
+        taskId,
+        {
+          workspaceId: targetWsId,
+          details: previousItem?.title,
+        }
+      );
+    } else if (patch.op === 'add') {
+      recordActivity('adicionou item ao checklist da tarefa', targetTitle, targetProjId, taskId, {
+        workspaceId: targetWsId,
+        details: patch.title || patch.item?.title,
+      });
+    } else if (patch.op === 'delete') {
+      recordActivity('removeu item do checklist da tarefa', targetTitle, targetProjId, taskId, {
+        workspaceId: targetWsId,
+        details: previousItem?.title,
+      });
+    } else if (patch.op === 'update') {
+      recordActivity('atualizou item do checklist da tarefa', targetTitle, targetProjId, taskId, {
+        workspaceId: targetWsId,
+        details: patch.title,
+        dedupeWindowMs: 5000,
+      });
     }
   };
 
@@ -1606,7 +2030,13 @@ export default function App() {
       activities: updatedActivities,
     });
 
-    recordActivity(`moveu a tarefa para "${targetCol?.title}"`, targetTask.title, targetTask.projectId, targetTask.id);
+    recordActivity(
+      `moveu a tarefa para "${targetCol?.title || 'outra coluna'}"`,
+      targetTask.title,
+      targetTask.projectId,
+      targetTask.id,
+      { workspaceId: targetTask.workspaceId }
+    );
   };
 
   const handleReorderTasks = (
@@ -1706,12 +2136,16 @@ export default function App() {
       const project = projects.find((p) => p.id === task?.projectId);
       const targetCol = project?.columns.find((c) => c.id === meta.targetColumnId);
       if (task && targetCol) {
-        recordActivity(`moveu a tarefa para "${targetCol.title}"`, task.title, task.projectId, task.id);
+        recordActivity(`moveu a tarefa para "${targetCol.title}"`, task.title, task.projectId, task.id, {
+          workspaceId: task.workspaceId,
+        });
       }
     } else if (meta) {
       const task = tasks.find((t) => t.id === meta.taskId);
       if (task) {
-        recordActivity(`reordenou a tarefa no quadro`, task.title, task.projectId, task.id);
+        recordActivity(`reordenou a tarefa no quadro`, task.title, task.projectId, task.id, {
+          workspaceId: task.workspaceId,
+        });
       }
     }
   };
@@ -1758,6 +2192,14 @@ export default function App() {
       columnId: nextColId,
       completedAt,
     });
+
+    recordActivity(
+      nextDone ? 'concluiu a tarefa' : 'reabriu a tarefa',
+      targetTask.title,
+      targetTask.projectId,
+      targetTask.id,
+      { workspaceId: targetTask.workspaceId }
+    );
   };
 
   const handleDeleteTask = (taskId: string) => {
@@ -1779,7 +2221,9 @@ export default function App() {
 
     // Exclusão assíncrona na nuvem do Supabase (D do CRUD)
     StorageService.deleteTaskAsync(taskId);
-    recordActivity('excluiu a tarefa', taskToDelete.title, taskToDelete.projectId);
+    recordActivity('excluiu a tarefa', taskToDelete.title, taskToDelete.projectId, undefined, {
+      workspaceId: taskToDelete.workspaceId,
+    });
     showToast({
       type: 'info',
       message: `Tarefa "${taskToDelete.title}" excluída.`,
@@ -1838,7 +2282,9 @@ export default function App() {
 
     // Criação assíncrona na nuvem do Supabase
     StorageService.createTaskAsync(newTask);
-    recordActivity('duplicou a tarefa', newTask.title, originalTask.projectId, newTaskId);
+    recordActivity('duplicou a tarefa', newTask.title, originalTask.projectId, newTaskId, {
+      workspaceId: originalTask.workspaceId,
+    });
 
     showToast({
       type: 'success',
@@ -1888,7 +2334,9 @@ export default function App() {
       isInStock: false,
     });
 
-    recordActivity('arquivou o card', taskToArchive.title, taskToArchive.projectId, taskToArchive.id);
+    recordActivity('arquivou o card', taskToArchive.title, taskToArchive.projectId, taskToArchive.id, {
+      workspaceId: taskToArchive.workspaceId,
+    });
 
     showToast({
       type: 'info',
@@ -1932,7 +2380,9 @@ export default function App() {
       updatedAt,
     });
 
-    recordActivity('retirou o card do estoque', targetTask.title, targetTask.projectId, targetTask.id);
+    recordActivity('retirou o card do estoque', targetTask.title, targetTask.projectId, targetTask.id, {
+      workspaceId: targetTask.workspaceId,
+    });
 
     showToast({
       type: 'success',
@@ -1972,7 +2422,9 @@ export default function App() {
       columnId: nextColumnId,
     });
 
-    recordActivity('restaurou o card para o quadro', taskToRestore.title, taskToRestore.projectId, taskToRestore.id);
+    recordActivity('restaurou o card para o quadro', taskToRestore.title, taskToRestore.projectId, taskToRestore.id, {
+      workspaceId: taskToRestore.workspaceId,
+    });
 
     showToast({
       type: 'success',
@@ -1988,7 +2440,9 @@ export default function App() {
     StorageService.deleteTaskAsync(taskId);
 
     if (taskToDelete) {
-      recordActivity('excluiu permanentemente o card', taskToDelete.title, taskToDelete.projectId);
+      recordActivity('excluiu permanentemente o card', taskToDelete.title, taskToDelete.projectId, undefined, {
+        workspaceId: taskToDelete.workspaceId,
+      });
     }
     showToast({
       type: 'info',
@@ -2001,7 +2455,10 @@ export default function App() {
     const task = tasks.find((t) => t.id === taskId);
     if (!task) return;
 
-    recordActivity('comentou na tarefa', task.title, task.projectId, task.id);
+    recordActivity('comentou na tarefa', task.title, task.projectId, task.id, {
+      workspaceId: task.workspaceId,
+      details: commentText.trim() ? `"${commentText.trim().slice(0, 120)}${commentText.trim().length > 120 ? '...' : ''}"` : undefined,
+    });
 
     // Notificar cada usuário mencionado
     mentionedUserIds.forEach((uid) => {
@@ -2188,7 +2645,11 @@ export default function App() {
       recordActivity(
         extraMembers.length > 0
           ? `criou o workspace "${createdWs.name}" e inscreveu ${extraMembers.length} usuário(s)`
-          : `criou o workspace "${createdWs.name}"`
+          : `criou o workspace "${createdWs.name}"`,
+        undefined,
+        undefined,
+        undefined,
+        { workspaceId: createdWs.id }
       );
 
       showToast({
@@ -2211,7 +2672,8 @@ export default function App() {
   const handleSaveWorkspace = (
     data: Partial<Workspace>,
     targetWorkspaceId?: string,
-    action?: string
+    action?: string,
+    skipActivity?: boolean
   ) => {
     const targetId = targetWorkspaceId || currentWorkspace.id;
     const baseWs = workspaces.find((w) => w.id === targetId) || currentWorkspace;
@@ -2229,12 +2691,15 @@ export default function App() {
       nextSlug = `${cleanBase}-${targetId.slice(-5)}`;
     }
 
-    const nextUpdates: Partial<Workspace> = {
+    const rawUpdates: Partial<Workspace> = {
       ...data,
       ...(typeof data.name === 'string' ? { name: data.name.trim() } : {}),
       ...(nextSlug ? { slug: nextSlug } : {}),
     };
-    const updatedWs = { ...baseWs, ...nextUpdates };
+    const nextUpdates = diffObjectFields<Workspace>(baseWs, rawUpdates);
+    if (Object.keys(nextUpdates).length === 0) return;
+
+    const updatedWs = { ...baseWs, ...nextUpdates, updatedAt: new Date().toISOString() };
 
     setWorkspaces((prev) => {
       const exists = prev.some((w) => w.id === targetId);
@@ -2251,13 +2716,23 @@ export default function App() {
     StorageService.updateWorkspaceAsync(targetId, nextUpdates, action || 'update_workspace');
 
     if (typeof nextUpdates.name === 'string' && nextUpdates.name && nextUpdates.name !== baseWs.name) {
-      recordActivity(`renomeou o workspace "${baseWs.name}" para "${nextUpdates.name}"`);
+      if (!skipActivity) {
+        recordActivity(
+          `renomeou o workspace "${baseWs.name}" para "${nextUpdates.name}"`,
+          undefined,
+          undefined,
+          undefined,
+          { workspaceId: targetId }
+        );
+      }
       showToast({
         type: 'success',
         message: `Workspace renomeado para "${nextUpdates.name}"!`,
       });
-    } else {
-      recordActivity('atualizou as configurações do workspace');
+    } else if (!skipActivity) {
+      recordActivity('atualizou as configurações do workspace', undefined, undefined, undefined, {
+        workspaceId: targetId,
+      });
     }
   };
 
@@ -2347,12 +2822,14 @@ export default function App() {
         ...currentWorkspace.members,
         { userId: targetUser.id, role, joinedAt: new Date().toISOString() },
       ];
-      handleSaveWorkspace({ members: updatedMembers });
+      handleSaveWorkspace({ members: updatedMembers }, currentWorkspace.id, 'update_workspace', true);
       if (SupabaseService.isConfigured()) {
         SupabaseService.upsertWorkspaceMember(currentWorkspace.id, targetUser.id, role).catch(() => {});
       }
       const roleLabel = ROLE_CONFIG[role]?.label || role;
-      recordActivity(`convidou ${targetUser.name} (${roleLabel}) para o workspace`);
+      recordActivity(`convidou ${targetUser.name} (${roleLabel}) para o workspace`, undefined, undefined, undefined, {
+        workspaceId: currentWorkspace.id,
+      });
       sendNotification(
         targetUser.id,
         'status_change',
@@ -2394,7 +2871,13 @@ export default function App() {
       const targetUser = res.users.find((u) => u.id === entry.userId);
       const roleLabel = ROLE_CONFIG[entry.role]?.label || entry.role;
       if (targetUser) {
-        recordActivity(`inscreveu ${targetUser.name} (${roleLabel}) no workspace "${currentWorkspace.name}"`);
+        recordActivity(
+          `inscreveu ${targetUser.name} (${roleLabel}) no workspace "${currentWorkspace.name}"`,
+          undefined,
+          undefined,
+          undefined,
+          { workspaceId: currentWorkspace.id }
+        );
         sendNotification(
           targetUser.id,
           'status_change',
@@ -2418,18 +2901,24 @@ export default function App() {
     const updatedMembers = currentWorkspace.members.map((m) =>
       m.userId === userId ? { ...m, role: newRole } : m
     );
-    handleSaveWorkspace({ members: updatedMembers });
+    handleSaveWorkspace({ members: updatedMembers }, currentWorkspace.id, 'update_workspace', true);
     if (SupabaseService.isConfigured()) {
       SupabaseService.upsertWorkspaceMember(currentWorkspace.id, userId, newRole).catch(() => {});
     }
     const targetUser = users.find((u) => u.id === userId);
     const roleLabel = ROLE_CONFIG[newRole]?.label || newRole;
-    recordActivity(`alterou o papel de ${targetUser?.name || 'membro'} para ${roleLabel}`);
+    recordActivity(
+      `alterou o papel de ${targetUser?.name || 'membro'} para ${roleLabel}`,
+      undefined,
+      undefined,
+      undefined,
+      { workspaceId: currentWorkspace.id }
+    );
   };
 
   const handleRemoveMember = (userId: string) => {
     const updatedMembers = currentWorkspace.members.filter((m) => m.userId !== userId);
-    handleSaveWorkspace({ members: updatedMembers }, undefined, 'remove_member');
+    handleSaveWorkspace({ members: updatedMembers }, currentWorkspace.id, 'remove_member', true);
     if (SupabaseService.isConfigured()) {
       SupabaseService.removeWorkspaceMember(currentWorkspace.id, userId).catch(() => {});
     }
@@ -2447,7 +2936,13 @@ export default function App() {
     setUsers(updatedUsers);
     StorageService.saveUsers(updatedUsers, true);
     const targetUser = users.find((u) => u.id === userId);
-    recordActivity(`removeu ${targetUser?.name || 'membro'} do workspace`);
+    recordActivity(
+      `removeu ${targetUser?.name || 'membro'} do workspace`,
+      undefined,
+      undefined,
+      undefined,
+      { workspaceId: currentWorkspace.id }
+    );
   };
 
   const handleDeleteWorkspace = (workspaceId: string) => {
@@ -2487,7 +2982,13 @@ export default function App() {
     setProjects((prev) => prev.filter((p) => p.workspaceId !== workspaceId));
     setTasks((prev) => prev.filter((t) => t.workspaceId !== workspaceId));
 
-    recordActivity(`excluiu permanentemente o workspace "${targetWs.name}"`);
+    recordActivity(
+      `excluiu permanentemente o workspace "${targetWs.name}"`,
+      undefined,
+      undefined,
+      undefined,
+      { workspaceId: remaining[0]?.id || currentWorkspace.id }
+    );
     showToast({
       type: 'info',
       message: `Workspace "${targetWs.name}" foi excluído permanentemente.`,
@@ -2514,11 +3015,37 @@ export default function App() {
           }
         }
       }
+      const partialProjectDiff = existingProj
+        ? diffObjectFields<Project>(existingProj, projectData, [
+            'name',
+            'description',
+            'color',
+            'icon',
+            'columns',
+            'memberIds',
+            'isArchived',
+          ])
+        : projectData;
+
+      if (existingProj && Object.keys(partialProjectDiff).length === 0) {
+        return;
+      }
+
       setProjects((prev) =>
-        prev.map((p) => (p.id === projectData.id ? { ...p, ...projectData } : p))
+        prev.map((p) =>
+          p.id === projectData.id
+            ? { ...p, ...partialProjectDiff, updatedAt: new Date().toISOString() }
+            : p
+        )
       );
-      StorageService.updateProjectAsync(projectData.id, projectData, 'update_project');
-      recordActivity(`atualizou o projeto "${projectData.name}"`);
+      StorageService.updateProjectAsync(projectData.id, partialProjectDiff, 'update_project');
+      recordActivity(
+        `atualizou o projeto "${partialProjectDiff.name || existingProj?.name || 'Projeto'}"`,
+        undefined,
+        projectData.id,
+        undefined,
+        { workspaceId: existingProj?.workspaceId || currentWorkspace.id }
+      );
     } else {
       const newProj: Project = {
         id: `proj-${Date.now()}`,
@@ -2539,7 +3066,9 @@ export default function App() {
       setProjects((prev) => [...prev, newProj]);
       setSelectedProjectId(newProj.id);
       StorageService.createProjectAsync(newProj);
-      recordActivity(`criou o novo projeto "${newProj.name}"`);
+      recordActivity(`criou o novo projeto "${newProj.name}"`, undefined, newProj.id, undefined, {
+        workspaceId: newProj.workspaceId,
+      });
     }
   };
 
@@ -2572,7 +3101,9 @@ export default function App() {
     setTasks((prev) => prev.filter((t) => t.projectId !== projectId));
     if (selectedProjectId === projectId) setSelectedProjectId('all');
     StorageService.deleteProjectAsync(projectId);
-    recordActivity(`excluiu o projeto "${proj.name}"`);
+    recordActivity(`excluiu o projeto "${proj.name}"`, undefined, projectId, undefined, {
+      workspaceId: proj.workspaceId,
+    });
     showToast({
       type: 'info',
       message: `Quadro "${proj.name}" excluído com sucesso.`,
@@ -2666,7 +3197,13 @@ export default function App() {
     );
     StorageService.updateProjectAsync(targetProj.id, { columns: updatedColumns }, 'delete_column');
 
-    recordActivity(`excluiu o quadro "${deletedCol?.title || 'Quadro'}" do projeto "${targetProj.name}"`);
+    recordActivity(
+      `excluiu o quadro "${deletedCol?.title || 'Quadro'}" do projeto "${targetProj.name}"`,
+      undefined,
+      targetProj.id,
+      undefined,
+      { workspaceId: targetProj.workspaceId }
+    );
     showToast({
       type: 'info',
       message: deleteTasksWithColumn
@@ -2784,14 +3321,24 @@ export default function App() {
       }
 
       recordActivity(
-        `duplicou a coluna "${origCol.title}" com ${clonedTasks.length} card(s) no quadro "${activeProject.name}"`
+        `duplicou a coluna "${origCol.title}" com ${clonedTasks.length} card(s) no quadro "${activeProject.name}"`,
+        undefined,
+        activeProject.id,
+        undefined,
+        { workspaceId: activeProject.workspaceId }
       );
       showToast({
         type: 'success',
         message: `Coluna "${origCol.title}" duplicada com ${clonedTasks.length} card(s)!`,
       });
     } else {
-      recordActivity(`copiou a estrutura da coluna "${origCol.title}" no quadro "${activeProject.name}"`);
+      recordActivity(
+        `copiou a estrutura da coluna "${origCol.title}" no quadro "${activeProject.name}"`,
+        undefined,
+        activeProject.id,
+        undefined,
+        { workspaceId: activeProject.workspaceId }
+      );
       showToast({
         type: 'success',
         message: `Coluna "${origCol.title}" copiada com sucesso!`,
@@ -2842,7 +3389,9 @@ export default function App() {
       prev.map((p) => (p.id === activeProject.id ? { ...p, columns: updatedColumns } : p))
     );
     StorageService.updateProjectAsync(activeProject.id, { columns: updatedColumns }, 'reorder_columns');
-    recordActivity(`reordenou os quadros em "${activeProject.name}"`);
+    recordActivity(`reordenou os quadros em "${activeProject.name}"`, undefined, activeProject.id, undefined, {
+      workspaceId: activeProject.workspaceId,
+    });
   };
 
   const handleUpdateColumn = (
@@ -2870,7 +3419,11 @@ export default function App() {
     recordActivity(
       prevCol.title !== trimmedTitle
         ? `renomeou o quadro "${prevCol.title}" para "${trimmedTitle}" em "${activeProject.name}"`
-        : `atualizou a cor do quadro "${trimmedTitle}" em "${activeProject.name}"`
+        : `atualizou a cor do quadro "${trimmedTitle}" em "${activeProject.name}"`,
+      undefined,
+      activeProject.id,
+      undefined,
+      { workspaceId: activeProject.workspaceId }
     );
     showToast({
       type: 'success',
@@ -2931,7 +3484,11 @@ export default function App() {
     StorageService.updateProjectAsync(targetProj.id, { columns: updatedColumns }, 'archive_column');
 
     recordActivity(
-      `${restore ? 'restaurou' : 'arquivou'} o quadro "${targetCol.title}" no projeto "${targetProj.name}"`
+      `${restore ? 'restaurou' : 'arquivou'} o quadro "${targetCol.title}" no projeto "${targetProj.name}"`,
+      undefined,
+      targetProj.id,
+      undefined,
+      { workspaceId: targetProj.workspaceId }
     );
     showToast({
       type: restore ? 'success' : 'info',
@@ -3020,7 +3577,11 @@ export default function App() {
     recordActivity(
       includeCards
         ? `duplicou o quadro "${origProj.name}" com ${clonedTasks.length} card(s)`
-        : `copiou a estrutura do quadro "${origProj.name}"`
+        : `copiou a estrutura do quadro "${origProj.name}"`,
+      undefined,
+      newProjId,
+      undefined,
+      { workspaceId: origProj.workspaceId }
     );
     showToast({
       type: 'success',
@@ -3041,7 +3602,13 @@ export default function App() {
     }
     StorageService.updateProjectAsync(projectId, { isArchived }, 'archive_project');
     const proj = projects.find((p) => p.id === projectId);
-    recordActivity(`${isArchived ? 'arquivou' : 'desarquivou'} o quadro "${proj?.name || 'Quadro'}"`);
+    recordActivity(
+      `${isArchived ? 'arquivou' : 'desarquivou'} o quadro "${proj?.name || 'Quadro'}"`,
+      undefined,
+      projectId,
+      undefined,
+      { workspaceId: proj?.workspaceId || currentWorkspace.id }
+    );
     showToast({
       type: 'info',
       message: isArchived
@@ -3055,6 +3622,9 @@ export default function App() {
   // Gestão de Tags
   const handleCreateTag = (newTag: Tag) => {
     setTags((prev) => [...prev, newTag]);
+    recordActivity(`criou a tag "${newTag.name}"`, undefined, activeProject?.id, undefined, {
+      workspaceId: currentWorkspace.id,
+    });
   };
 
   // Notificações Read
@@ -3437,7 +4007,7 @@ export default function App() {
           }`}
         >
           <div className={`max-w-7xl mx-auto h-full ${viewMode === 'kanban' ? 'flex flex-col min-h-0' : ''}`}>
-            {workspaceProjects.length === 0 && viewMode !== 'archived' ? (
+            {workspaceProjects.length === 0 && viewMode !== 'archived' && viewMode !== 'activity_feed' ? (
               <WelcomeEmptyState
                 onCreateFirstBoard={handleOpenCreateBoard}
                 onLoadSampleBoard={handleLoadSampleBoard}
@@ -3570,9 +4140,11 @@ export default function App() {
 
                 {viewMode === 'activity_feed' && (
                   <ActivityFeedView
-                    activities={activities}
+                    activities={workspaceActivities}
                     workspaceMembers={workspaceMembers}
+                    allUsers={users}
                     projects={workspaceProjects}
+                    workspaceName={currentWorkspace.name}
                     onSelectTask={(taskId) => {
                       const t = tasks.find((item) => item.id === taskId);
                       if (t) {
@@ -3622,13 +4194,13 @@ export default function App() {
         currentUser={currentUser}
         currentUserRole={currentUserRole}
         onSaveTask={handleSaveTask}
+        onPatchChecklistItem={handlePatchChecklistItem}
         onDeleteTask={handleDeleteTask}
         onDuplicateTask={handleDuplicateTask}
         onArchiveTask={handleArchiveTask}
         onCreateTag={handleCreateTag}
         onAddComment={handleAddComment}
         onCardSentToStock={(taskTitle, projId) => {
-          recordActivity('enviou o card para o estoque', taskTitle, projId);
           showToast({
             type: 'success',
             message: `Card "${taskTitle}" direcionado para a aba Estoque!`,
@@ -3706,6 +4278,16 @@ export default function App() {
             if (updatedCurrentWs) setCurrentWorkspace(updatedCurrentWs);
             return merged;
           });
+          const roleLabel = ROLE_CONFIG[role]?.label || role;
+          targetWsIds.forEach((wsId) => {
+            recordActivity(
+              `cadastrou e vinculou ${newUser.name} (${roleLabel}) ao workspace`,
+              undefined,
+              undefined,
+              undefined,
+              { workspaceId: wsId }
+            );
+          });
           showToast({
             type: 'success',
             message: `Usuário ${newUser.name} cadastrado e vinculado com sucesso!`,
@@ -3746,6 +4328,7 @@ export default function App() {
           setWorkspaces(StorageService.getWorkspaces());
           setUsers(StorageService.getUsers());
           setTags(StorageService.getTags());
+          setActivities(StorageService.getActivities());
         }}
       />
 
@@ -3876,6 +4459,16 @@ export default function App() {
             const updatedCurrentWs = merged.find((w) => w.id === currentWorkspace.id);
             if (updatedCurrentWs) setCurrentWorkspace(updatedCurrentWs);
             return merged;
+          });
+          const roleLabel = ROLE_CONFIG[role]?.label || role;
+          targetWsIds.forEach((wsId) => {
+            recordActivity(
+              `cadastrou o usuário ${newUser.name} (${roleLabel}) no workspace`,
+              undefined,
+              undefined,
+              undefined,
+              { workspaceId: wsId }
+            );
           });
           showToast({
             type: 'success',

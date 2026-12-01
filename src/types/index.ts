@@ -120,7 +120,7 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
       '1 quadro (board) operacional',
       'Visualização Kanban e Lista',
       'Cards com checklists e anexos básicos',
-      'Fichas técnicas essenciais',
+      'Fichas de requisição essenciais',
       'Suporte via FAQ e comunidade',
     ],
     modules: {
@@ -151,7 +151,7 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
     features: [
       'Até 8 membros na equipe',
       'Até 3 quadros (boards) operacionais',
-      'Fichas técnicas padrão',
+      'Fichas de requisição padrão',
       'Filtros avançados e tags personalizadas',
       'Histórico de atividades recentes',
       'Exportação básica de relatórios',
@@ -185,7 +185,7 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
     features: [
       'Até 20 membros na equipe',
       'Até 8 quadros (boards) simultâneos',
-      'Fichas técnicas completas com cálculo de custos',
+      'Fichas de requisição completas com cálculo de custos',
       'Relatórios de produtividade e métricas avançadas',
       'Anexos de mídias e fotos ilimitados',
       'Exportação de dados em PDF / Excel',
@@ -222,7 +222,7 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
       'Automações e gatilhos de produção',
       'Dashboard macro com BI e indicadores operacionais',
       'Registro de auditoria e conformidade',
-      'Fichas técnicas e ordens ilimitadas',
+      'Fichas de requisição e ordens ilimitadas',
       'Gerente de contas dedicado e suporte 24/7',
     ],
     modules: {
@@ -403,6 +403,8 @@ export interface Workspace {
   companyName?: string;
   lastAccessAt?: string;
   orderIndex?: number;
+  updatedAt?: string;
+  version?: number;
 }
 
 export interface BoardColumn {
@@ -433,12 +435,33 @@ export interface Project {
   memberIds: string[];
   isArchived?: boolean;
   createdAt: string;
+  updatedAt?: string;
+  version?: number;
 }
 
 export interface ChecklistItem {
   id: string;
   title: string;
   isCompleted: boolean;
+  updatedAt?: string;
+}
+
+export interface ChecklistPatch {
+  op: 'toggle' | 'add' | 'update' | 'delete';
+  itemId: string;
+  title?: string;
+  isCompleted?: boolean;
+  item?: ChecklistItem;
+  updatedAt: string;
+}
+
+export interface SyncConflictEvent {
+  entity: 'task' | 'project' | 'workspace' | 'profile';
+  entityId: string;
+  entityTitle?: string;
+  conflictedFields: string[];
+  resolvedAt: string;
+  message: string;
 }
 
 export interface Comment {
@@ -547,6 +570,7 @@ export interface Task {
   frameColor?: string;
   createdAt: string;
   updatedAt: string;
+  version?: number;
 }
 
 export interface WorkspaceActivity {
@@ -557,6 +581,7 @@ export interface WorkspaceActivity {
   taskId?: string;
   taskTitle?: string;
   userId: string;
+  userName?: string;
   action: string;
   details?: string;
   timestamp: string;

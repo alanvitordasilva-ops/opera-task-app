@@ -1719,7 +1719,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                                     className="w-full px-3 py-1.5 text-xs text-left text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 flex items-center gap-2 transition-colors font-medium"
                                   >
                                     <FileSpreadsheet className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
-                                    <span>Ficha Técnica</span>
+                                    <span>Ficha de Requisição</span>
                                   </button>
 
                                   <button
@@ -2105,7 +2105,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                             className={`inline-flex items-center gap-1 ${
                               isMobileSplitView ? 'px-1 py-0.5 text-[8.5px] md:px-1.5 md:text-[10px]' : 'px-1.5 py-0.5 text-[10px]'
                             } rounded-md bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800/70 font-semibold max-w-full`}
-                            title={`Ficha Técnica: ${task.fichaTecnica.nomeItem} (${task.fichaTecnica.ingredientes?.length || 0} ingredientes)`}
+                            title={`Ficha de Requisição: ${task.fichaTecnica.nomeItem} (${task.fichaTecnica.ingredientes?.length || 0} ingredientes)`}
                           >
                             <FileSpreadsheet className={`${isMobileSplitView ? 'w-2.5 h-2.5 md:w-3 md:h-3' : 'w-3 h-3'} text-teal-600 dark:text-teal-400 shrink-0`} />
                             <span className="truncate max-w-[56px] md:max-w-[85px]">{task.fichaTecnica.nomeItem}</span>

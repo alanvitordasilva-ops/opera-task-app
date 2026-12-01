@@ -1,4 +1,4 @@
-import { Priority, WorkspaceRole, Task, Project, ChecklistItem, User } from '../types/index.ts';
+import { Priority, WorkspaceRole, Task, Project, ChecklistItem, ChecklistPatch, User, WorkspaceActivity } from '../types/index.ts';
 
 export const PRIORITY_CONFIG: Record<
   Priority,
@@ -816,10 +816,346 @@ export function buildUniqueTaskId(prefix: string = 'task'): string {
 }
 
 /**
- * Mescla duas listas de cards/tarefas de forma não-destrutiva:
+ * Compara dois objetos e retorna EXCLUSIVAMENTE os campos que realmente mudaram.
+ * Garante mutações parciais (campo a campo) evitando sobrescrever propriedades
+ * editadas concorrentemente por outros usuários.
+ */
+export function diffObjectFields<T extends Record<string, any>>(
+  prev: Partial<T> | null | undefined,
+  next: Partial<T>,
+  allowedKeys?: Array<keyof T>
+): Partial<T> {
+  const diff: Partial<T> = {};
+  const keys = (allowedKeys || (Object.keys(next) as Array<keyof T>)) as Array<keyof T>;
+
+  for (const key of keys) {
+    if (!(key in next)) continue;
+    const nextVal = next[key];
+    if (nextVal === undefined && (!prev || prev[key] === undefined)) continue;
+
+    const prevVal = prev ? prev[key] : undefined;
+    const isEqual =
+      prevVal === nextVal ||
+      (prevVal !== undefined &&
+        nextVal !== undefined &&
+        typeof prevVal === 'object' &&
+        typeof nextVal === 'object' &&
+        JSON.stringify(prevVal) === JSON.stringify(nextVal));
+
+    if (!isEqual) {
+      diff[key] = nextVal;
+    }
+  }
+
+  return diff;
+}
+
+/**
+ * Aplica uma mutação isolada em um único item do checklist (por ID do item),
+ * preservando integralmente o estado e progresso de todos os demais itens.
+ */
+export function applyChecklistPatch(
+  checklist: ChecklistItem[] | undefined,
+  patch: ChecklistPatch
+): ChecklistItem[] {
+  const list = Array.isArray(checklist) ? [...checklist] : [];
+  const patchTs = patch.updatedAt || new Date().toISOString();
+
+  if (patch.op === 'add') {
+    const itemToAdd: ChecklistItem = patch.item
+      ? { ...patch.item, updatedAt: patch.item.updatedAt || patchTs }
+      : {
+          id: patch.itemId,
+          title: (patch.title || '').trim(),
+          isCompleted: Boolean(patch.isCompleted),
+          updatedAt: patchTs,
+        };
+    if (!itemToAdd.id) return list;
+    const existingIdx = list.findIndex((i) => i.id === itemToAdd.id);
+    if (existingIdx !== -1) {
+      list[existingIdx] = { ...list[existingIdx], ...itemToAdd, updatedAt: patchTs };
+      return list;
+    }
+    return [...list, itemToAdd];
+  }
+
+  if (patch.op === 'delete') {
+    return list.filter((i) => i.id !== patch.itemId);
+  }
+
+  if (patch.op === 'toggle') {
+    return list.map((i) => {
+      if (i.id !== patch.itemId) return i;
+      const nextCompleted =
+        typeof patch.isCompleted === 'boolean' ? patch.isCompleted : !i.isCompleted;
+      return { ...i, isCompleted: nextCompleted, updatedAt: patchTs };
+    });
+  }
+
+  if (patch.op === 'update') {
+    return list.map((i) => {
+      if (i.id !== patch.itemId) return i;
+      return {
+        ...i,
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(typeof patch.isCompleted === 'boolean' ? { isCompleted: patch.isCompleted } : {}),
+        updatedAt: patchTs,
+      };
+    });
+  }
+
+  return list;
+}
+
+/**
+ * Mescla dois checklists item a item pelo `id`, usando `updatedAt` de cada item
+ * para impedir que dois usuários marcando itens diferentes do mesmo cartão
+ * sobrescrevam o progresso um do outro.
+ */
+export function mergeChecklistsById(
+  baseChecklist: ChecklistItem[] | undefined,
+  incomingChecklist: ChecklistItem[] | undefined,
+  preferIncomingOnTie = true
+): ChecklistItem[] {
+  const base = Array.isArray(baseChecklist) ? baseChecklist : [];
+  const incoming = Array.isArray(incomingChecklist) ? incomingChecklist : [];
+
+  if (base.length === 0) return incoming;
+  if (incoming.length === 0) return base;
+
+  const parseTs = (val?: string): number => {
+    if (!val) return 0;
+    const ts = Date.parse(val);
+    return Number.isNaN(ts) ? 0 : ts;
+  };
+
+  const baseMap = new Map<string, ChecklistItem>();
+  base.forEach((item) => {
+    if (item?.id) baseMap.set(item.id, item);
+  });
+
+  const incomingMap = new Map<string, ChecklistItem>();
+  incoming.forEach((item) => {
+    if (item?.id) incomingMap.set(item.id, item);
+  });
+
+  // Mantém a ordem da lista mais recente (incoming) e reconcilia cada item por timestamp
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  incoming.forEach((item) => {
+    if (item?.id && !seen.has(item.id)) {
+      seen.add(item.id);
+      orderedIds.push(item.id);
+    }
+  });
+
+  // Se algum item local possui timestamp mais novo que o incoming, preserva-o apenas se ainda existir em incoming
+  // (respeitando exclusões explícitas feitas no servidor quando o item não está no incoming mais recente)
+  const merged: ChecklistItem[] = [];
+  for (const id of orderedIds) {
+    const bItem = baseMap.get(id);
+    const iItem = incomingMap.get(id);
+    if (bItem && iItem) {
+      const bTs = parseTs(bItem.updatedAt);
+      const iTs = parseTs(iItem.updatedAt);
+      if (bTs > iTs) {
+        merged.push(bItem);
+      } else if (iTs > bTs) {
+        merged.push(iItem);
+      } else {
+        merged.push(preferIncomingOnTie ? iItem : bItem);
+      }
+    } else if (iItem) {
+      merged.push(iItem);
+    }
+  }
+
+  return merged;
+}
+
+/**
+ * Mescla comentários por ID mantendo ordem cronológica sem duplicatas.
+ */
+export function mergeCommentsById<T extends { id: string; createdAt?: string }>(
+  baseComments: T[] | undefined,
+  incomingComments: T[] | undefined
+): T[] {
+  const base = Array.isArray(baseComments) ? baseComments : [];
+  const incoming = Array.isArray(incomingComments) ? incomingComments : [];
+  if (base.length === 0) return incoming;
+  if (incoming.length === 0) return base;
+
+  const map = new Map<string, T>();
+  base.forEach((c) => {
+    if (c?.id) map.set(c.id, c);
+  });
+  incoming.forEach((c) => {
+    if (c?.id) map.set(c.id, { ...map.get(c.id), ...c });
+  });
+
+  return Array.from(map.values()).sort((a, b) => {
+    const ta = Date.parse(a.createdAt || '') || 0;
+    const tb = Date.parse(b.createdAt || '') || 0;
+    return ta - tb;
+  });
+}
+
+/**
+ * Reconcilia duas versões do mesmo card respeitando `updatedAt` (e `version`),
+ * preservando atualizações concorrentes de itens distintos do checklist e comentários.
+ */
+export function mergeTaskRecord(existing: Task, incoming: Task): Task {
+  const parseTs = (t?: Partial<Task>): number => {
+    if (!t) return 0;
+    const raw = t.updatedAt || t.createdAt;
+    if (!raw) return 0;
+    const parsed = Date.parse(raw);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  };
+
+  const existingTs = parseTs(existing);
+  const incomingTs = parseTs(incoming);
+  const incomingIsNewer = incomingTs >= existingTs;
+
+  const winner = incomingIsNewer ? { ...existing, ...incoming } : { ...incoming, ...existing };
+
+  // Mescla checklist item a item quando ambos os lados possuem timestamps por item
+  const hasItemTimestamps =
+    (existing.checklist || []).some((c) => Boolean(c.updatedAt)) ||
+    (incoming.checklist || []).some((c) => Boolean(c.updatedAt));
+
+  if (hasItemTimestamps) {
+    winner.checklist = incomingIsNewer
+      ? mergeChecklistsById(existing.checklist, incoming.checklist, true)
+      : mergeChecklistsById(incoming.checklist, existing.checklist, true);
+  }
+
+  // Mescla comentários de forma idempotente pelo ID
+  if (Array.isArray(existing.comments) && Array.isArray(incoming.comments)) {
+    const maxLen = Math.max(existing.comments.length, incoming.comments.length);
+    if (maxLen > 0) {
+      // Se o vencedor removeu explicitamente um comentário (timestamp mais novo e menos itens), respeita o vencedor
+      if (incomingIsNewer && incoming.comments.length < existing.comments.length) {
+        winner.comments = incoming.comments;
+      } else if (!incomingIsNewer && existing.comments.length < incoming.comments.length) {
+        winner.comments = existing.comments;
+      } else {
+        winner.comments = mergeCommentsById(existing.comments, incoming.comments);
+      }
+    }
+  }
+
+  return winner;
+}
+
+const TASK_FIELD_LABELS: Record<string, string> = {
+  title: 'título',
+  description: 'descrição',
+  priority: 'prioridade',
+  columnId: 'coluna',
+  projectId: 'quadro',
+  dueDate: 'data de entrega',
+  assigneeIds: 'responsáveis',
+  tags: 'etiquetas',
+  checklist: 'checklist',
+  attachments: 'anexos',
+  frameColor: 'cor do card',
+  fichaTecnica: 'Ficha de Requisição',
+  isCompleted: 'status de conclusão',
+  isInStock: 'estoque',
+  isArchived: 'arquivamento',
+};
+
+export function getTaskFieldLabel(field: string): string {
+  return TASK_FIELD_LABELS[field] || field;
+}
+
+/**
+ * Reconcilia uma atualização parcial local com uma versão mais recente do servidor (detecção de conflitos):
+ * - Campos alterados no servidor que NÃO foram alterados localmente permanecem intactos no servidor.
+ * - Campos alterados localmente que NÃO mudaram no servidor desde `baseTask` são aplicados normalmente.
+ * - Em caso de conflito no MESMO campo, prioriza o dado mais recente do servidor e lista o campo em `conflictedFields`.
+ */
+export function reconcileTaskUpdateWithServer(
+  localUpdates: Partial<Task>,
+  serverTask: Task,
+  baseTask?: Partial<Task> | null
+): {
+  safeUpdatesToApply: Partial<Task>;
+  conflictedFields: string[];
+  authoritativeTask: Task;
+} {
+  const safeUpdatesToApply: Partial<Task> = {};
+  const conflictedFields: string[] = [];
+
+  const ignoredKeys = new Set(['id', 'updatedAt', 'version', 'createdAt', 'activities']);
+  const keys = Object.keys(localUpdates) as Array<keyof Task>;
+
+  for (const key of keys) {
+    if (ignoredKeys.has(String(key))) continue;
+    const localVal = localUpdates[key];
+    if (localVal === undefined) continue;
+
+    const serverVal = serverTask[key];
+    const baseVal = baseTask ? baseTask[key] : undefined;
+
+    const sameAsServer =
+      localVal === serverVal ||
+      (typeof localVal === 'object' &&
+        typeof serverVal === 'object' &&
+        JSON.stringify(localVal) === JSON.stringify(serverVal));
+
+    if (sameAsServer) continue;
+
+    // Se temos baseTask, verificamos se o servidor realmente alterou este campo desde que o usuário começou a editar
+    const serverChangedThisField =
+      baseTask !== undefined && baseTask !== null
+        ? !(
+            baseVal === serverVal ||
+            (typeof baseVal === 'object' &&
+              typeof serverVal === 'object' &&
+              JSON.stringify(baseVal) === JSON.stringify(serverVal))
+          )
+        : true;
+
+    if (!serverChangedThisField) {
+      // Sem conflito neste campo: o outro usuário editou OUTRO campo! Podemos gravar com segurança.
+      (safeUpdatesToApply as any)[key] = localVal;
+    } else if (key === 'checklist' && Array.isArray(localVal) && Array.isArray(serverVal)) {
+      // Para checklist, tenta mesclar por item ID para preservar ambos os progressos
+      const mergedChecklist = mergeChecklistsById(
+        localVal as ChecklistItem[],
+        serverVal as ChecklistItem[],
+        true
+      );
+      if (JSON.stringify(mergedChecklist) !== JSON.stringify(serverVal)) {
+        safeUpdatesToApply.checklist = mergedChecklist;
+      }
+      conflictedFields.push('checklist');
+    } else {
+      // Conflito no mesmo campo: prioriza o valor mais recente do servidor
+      conflictedFields.push(String(key));
+    }
+  }
+
+  const authoritativeTask: Task = {
+    ...serverTask,
+    ...safeUpdatesToApply,
+  };
+
+  return {
+    safeUpdatesToApply,
+    conflictedFields,
+    authoritativeTask,
+  };
+}
+
+/**
+ * Mescla duas listas de cards/tarefas de forma não-destrutiva e idempotente:
  * - Respeita tombstones de exclusão explícita (`deletedTaskIds`)
+ * - Nunca duplica cards com o mesmo `id`
  * - Preserva cards locais que ainda não subiram para o servidor/nuvem
- * - Entre versões com o mesmo ID, mantém a versão com `updatedAt` mais recente
+ * - Entre versões com o mesmo ID, mantém a versão com `updatedAt` mais recente e mescla checklist/comentários
  */
 export function mergeTaskLists(
   baseTasks: Task[],
@@ -829,14 +1165,6 @@ export function mergeTaskLists(
   const deletedSet = new Set<string>(deletedTaskIds ? Array.from(deletedTaskIds) : []);
   const map = new Map<string, Task>();
   const orderKeys: string[] = [];
-
-  const getTimestamp = (t?: Partial<Task>): number => {
-    if (!t) return 0;
-    const raw = t.updatedAt || t.createdAt;
-    if (!raw) return 0;
-    const parsed = Date.parse(raw);
-    return Number.isNaN(parsed) ? 0 : parsed;
-  };
 
   if (Array.isArray(baseTasks)) {
     for (const task of baseTasks) {
@@ -854,12 +1182,7 @@ export function mergeTaskLists(
         map.set(incoming.id, incoming);
         orderKeys.unshift(incoming.id);
       } else {
-        const existingTs = getTimestamp(existing);
-        const incomingTs = getTimestamp(incoming);
-        if (incomingTs >= existingTs) {
-          // Mantém campos locais se o remoto vier parcial (undefined), mas prioriza o registro mais novo
-          map.set(incoming.id, { ...existing, ...incoming });
-        }
+        map.set(incoming.id, mergeTaskRecord(existing, incoming));
       }
     }
   }
@@ -1032,4 +1355,56 @@ export function mergeProjectColumns<T extends { id: string; order?: number }>(
 
   return merged;
 }
+
+/**
+ * Mescla duas listas de atividades do feed de forma não-destrutiva:
+ * - Deduplica por `id` preservando o registro mais completo
+ * - Remove atividades pertencentes a workspaces excluídos
+ * - Ordena estritamente da mais recente para a mais antiga (`timestamp` descendente)
+ * - Limita o total retido para manter performance e histórico amplo por workspace
+ */
+export function mergeActivityLists(
+  baseActivities: WorkspaceActivity[],
+  incomingActivities: WorkspaceActivity[],
+  deletedWorkspaceIds?: Iterable<string> | null,
+  maxItems: number = 500
+): WorkspaceActivity[] {
+  const deletedWsSet = new Set<string>(deletedWorkspaceIds ? Array.from(deletedWorkspaceIds) : []);
+  const map = new Map<string, WorkspaceActivity>();
+
+  const ingest = (list?: WorkspaceActivity[]) => {
+    if (!Array.isArray(list)) return;
+    for (const act of list) {
+      if (!act || !act.id) continue;
+      if (act.workspaceId && deletedWsSet.has(act.workspaceId)) continue;
+      const existing = map.get(act.id);
+      if (!existing) {
+        map.set(act.id, act);
+      } else {
+        map.set(act.id, {
+          ...existing,
+          ...act,
+          userName: act.userName || existing.userName,
+          projectId: act.projectId || existing.projectId,
+          taskId: act.taskId || existing.taskId,
+          taskTitle: act.taskTitle || existing.taskTitle,
+          details: act.details || existing.details,
+        });
+      }
+    }
+  };
+
+  ingest(baseActivities);
+  ingest(incomingActivities);
+
+  const getTs = (a: WorkspaceActivity): number => {
+    const parsed = Date.parse(a.timestamp || '');
+    return Number.isNaN(parsed) ? 0 : parsed;
+  };
+
+  return Array.from(map.values())
+    .sort((a, b) => getTs(b) - getTs(a))
+    .slice(0, maxItems);
+}
+
 
