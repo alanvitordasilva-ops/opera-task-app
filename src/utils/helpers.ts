@@ -537,15 +537,243 @@ export function canModifyCompletedTask(role: WorkspaceRole, isMaster = false): b
   return role === 'owner' || role === 'admin';
 }
 
+/**
+ * Normaliza títulos de colunas/quadros para comparação insensível a maiúsculas,
+ * acentos, espaços extras e pontuação decorativa nas bordas.
+ */
+export function normalizeBoardTitle(title?: string | null): string {
+  if (!title || typeof title !== 'string') return '';
+  return title
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const COMPLETED_NOMENCLATURE_EXACT = new Set([
+  'concluido',
+  'concluidos',
+  'concluida',
+  'concluidas',
+  'finalizado',
+  'finalizados',
+  'finalizada',
+  'finalizadas',
+  'feito',
+  'feitos',
+  'done',
+  'completed',
+  'finished',
+  'tarefas concluidas',
+  'cards concluidos',
+  'itens concluidos',
+  'quadro concluido',
+  'quadro de concluidos',
+  'tarefas finalizadas',
+  'cards finalizados',
+  'itens finalizados',
+  'quadro finalizado',
+  'quadro de finalizados',
+]);
+
+/**
+ * Verifica de forma normalizada se o nome de uma coluna ou quadro corresponde
+ * à nomenclatura de concluídos (ex.: "Concluído", "Concluídos", "Finalizado",
+ * "Finalizados" ou um nome customizado configurado no board/workspace).
+ */
+export function isCompletedColumnTitle(
+  title?: string | null,
+  configuredName?: string | null
+): boolean {
+  const norm = normalizeBoardTitle(title);
+  if (!norm) return false;
+
+  if (configuredName) {
+    const normConfigured = normalizeBoardTitle(configuredName);
+    if (normConfigured && norm === normConfigured) return true;
+  }
+
+  if (COMPLETED_NOMENCLATURE_EXACT.has(norm)) return true;
+
+  // Evita falsos positivos como "Não concluído", "A concluir" ou "Pendentes de conclusão"
+  if (/\b(nao|pendente|pendentes|a concluir|em andamento)\b/.test(norm)) {
+    return false;
+  }
+
+  return /\b(concluid[oa]s?|finalizad[oa]s?)\b/.test(norm);
+}
+
+/**
+ * Verifica se uma coluna é considerada coluna de concluídos (por flag explícita
+ * `isCompletedColumn` ou por nomenclatura normalizada).
+ */
+export function isColumnCompleted(
+  col?: { title?: string; isCompletedColumn?: boolean; isArchived?: boolean } | null,
+  configuredName?: string | null
+): boolean {
+  if (!col || col.isArchived) return false;
+  return Boolean(col.isCompletedColumn) || isCompletedColumnTitle(col.title, configuredName);
+}
+
 export function isTaskInDoneColumn(
   task: { isCompleted?: boolean; columnId: string },
-  columns?: { id: string; title: string; isCompletedColumn?: boolean }[]
+  columns?: { id: string; title: string; isCompletedColumn?: boolean; isArchived?: boolean }[]
 ): boolean {
   if (task.isCompleted) return true;
   if (!columns || columns.length === 0) return false;
   const col = columns.find((c) => c.id === task.columnId);
   if (!col) return false;
-  return !!col.isCompletedColumn || col.title.trim().toLowerCase().includes('conclu');
+  return isColumnCompleted(col);
+}
+
+export interface CompletedDestinationResolution {
+  found: boolean;
+  alreadyAtDestination: boolean;
+  projectId: string;
+  columnId: string;
+  columnTitle?: string;
+  projectName?: string;
+  movedProject: boolean;
+  movedColumn: boolean;
+}
+
+/**
+ * Resolve o quadro/coluna de destino ao concluir um card:
+ * 1. Se o card já estiver em uma coluna de concluídos, mantém-no lá (sem duplicar nem causar loop).
+ * 2. Procura no projeto/quadro atual uma coluna ativa configurada como concluídos ou cuja
+ *    nomenclatura normalizada corresponda ("Concluído", "Concluídos", "Finalizado", "Finalizados", etc.).
+ * 3. Se não houver coluna no projeto atual, verifica se existe no mesmo workspace um quadro/projeto ativo
+ *    cuja nomenclatura normalizada corresponda a concluídos.
+ * 4. Fallback seguro: caso não exista destino compatível, NÃO cria colunas e mantém o card
+ *    exatamente no seu próprio quadro/coluna atual.
+ */
+export function resolveCompletedDestination(params: {
+  task: Pick<Task, 'id' | 'workspaceId' | 'projectId' | 'columnId'>;
+  currentProject?: Project | null;
+  workspaceProjects?: Project[];
+  configuredCompletedName?: string | null;
+}): CompletedDestinationResolution {
+  const { task, currentProject, workspaceProjects = [], configuredCompletedName } = params;
+  const activeCols = (currentProject?.columns || []).filter((c) => c && !c.isArchived);
+  const currentCol = activeCols.find((c) => c.id === task.columnId);
+
+  // 1. Já está em uma coluna/quadro de destino de concluídos -> não move nem gera loop
+  if (currentCol && isColumnCompleted(currentCol, configuredCompletedName)) {
+    return {
+      found: true,
+      alreadyAtDestination: true,
+      projectId: task.projectId,
+      columnId: task.columnId,
+      columnTitle: currentCol.title,
+      projectName: currentProject?.name,
+      movedProject: false,
+      movedColumn: false,
+    };
+  }
+
+  // 2. Busca coluna correspondente no projeto/quadro atual
+  const normConfigured = normalizeBoardTitle(configuredCompletedName);
+  const targetColInProject =
+    (normConfigured
+      ? activeCols.find((c) => normalizeBoardTitle(c.title) === normConfigured)
+      : undefined) ||
+    activeCols.find((c) => Boolean(c.isCompletedColumn)) ||
+    activeCols.find((c) => isCompletedColumnTitle(c.title, configuredCompletedName));
+
+  if (currentProject && targetColInProject) {
+    return {
+      found: true,
+      alreadyAtDestination: targetColInProject.id === task.columnId,
+      projectId: currentProject.id,
+      columnId: targetColInProject.id,
+      columnTitle: targetColInProject.title,
+      projectName: currentProject.name,
+      movedProject: currentProject.id !== task.projectId,
+      movedColumn: targetColInProject.id !== task.columnId,
+    };
+  }
+
+  // 3. Se o projeto atual já é um quadro de concluídos, mantém o card onde está
+  if (currentProject && isCompletedColumnTitle(currentProject.name, configuredCompletedName)) {
+    return {
+      found: true,
+      alreadyAtDestination: true,
+      projectId: task.projectId,
+      columnId: task.columnId,
+      columnTitle: currentCol?.title,
+      projectName: currentProject.name,
+      movedProject: false,
+      movedColumn: false,
+    };
+  }
+
+  // 4. Verifica se há no workspace atual um quadro/projeto ativo dedicado a concluídos
+  const targetCompletedProject = workspaceProjects.find((p) => {
+    if (!p || p.isArchived || p.id === task.projectId) return false;
+    if (task.workspaceId && p.workspaceId && p.workspaceId !== task.workspaceId) return false;
+    const pActiveCols = (p.columns || []).filter((c) => c && !c.isArchived);
+    if (pActiveCols.length === 0) return false;
+    return isCompletedColumnTitle(p.name, configuredCompletedName);
+  });
+
+  if (targetCompletedProject) {
+    const pActiveCols = (targetCompletedProject.columns || []).filter((c) => c && !c.isArchived);
+    const destCol =
+      pActiveCols.find((c) => isColumnCompleted(c, configuredCompletedName)) || pActiveCols[0];
+
+    if (destCol) {
+      return {
+        found: true,
+        alreadyAtDestination: false,
+        projectId: targetCompletedProject.id,
+        columnId: destCol.id,
+        columnTitle: destCol.title,
+        projectName: targetCompletedProject.name,
+        movedProject: true,
+        movedColumn: true,
+      };
+    }
+  }
+
+  // 5. Fallback seguro: mantém o card exatamente no seu quadro/coluna atual
+  return {
+    found: false,
+    alreadyAtDestination: true,
+    projectId: task.projectId,
+    columnId: task.columnId,
+    columnTitle: currentCol?.title,
+    projectName: currentProject?.name,
+    movedProject: false,
+    movedColumn: false,
+  };
+}
+
+/**
+ * Calcula a próxima posição (`order`) disponível na coluna de destino para um card movido.
+ */
+export function computeNextColumnOrder(
+  allTasks: Task[],
+  projectId: string,
+  columnId: string,
+  excludeTaskId?: string
+): number {
+  const siblings = allTasks.filter(
+    (t) =>
+      t &&
+      t.id !== excludeTaskId &&
+      !t.isArchived &&
+      !t.isInStock &&
+      t.projectId === projectId &&
+      t.columnId === columnId
+  );
+  if (siblings.length === 0) return 0;
+  const maxOrder = siblings.reduce(
+    (max, item) => Math.max(max, typeof item.order === 'number' ? item.order : 0),
+    -1
+  );
+  return maxOrder + 1;
 }
 
 export interface ParsedDueDate {

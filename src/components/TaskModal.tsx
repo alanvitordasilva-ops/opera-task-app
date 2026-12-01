@@ -67,6 +67,7 @@ import {
   isUserMaster,
   canModifyCompletedTask,
   isTaskInDoneColumn,
+  isColumnCompleted,
   diffObjectFields,
   applyChecklistPatch,
   mergeChecklistsById,
@@ -98,6 +99,7 @@ interface TaskModalProps {
   currentUserRole?: WorkspaceRole;
   onSaveTask: (taskData: Partial<Task> & { id?: string }) => void;
   onPatchChecklistItem?: (taskId: string, patch: ChecklistPatch) => void;
+  onToggleTaskComplete?: (taskId: string) => void;
   onDeleteTask?: (taskId: string) => void;
   onDuplicateTask?: (task: Task) => void;
   onArchiveTask?: (taskId: string) => void;
@@ -120,6 +122,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   currentUserRole = 'member',
   onSaveTask,
   onPatchChecklistItem,
+  onToggleTaskComplete,
   onDeleteTask,
   onDuplicateTask,
   onArchiveTask,
@@ -212,12 +215,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   // Regras de bloqueio de card concluído
   const canModifyCompleted = canModifyCompletedTask(currentUserRole, isMaster);
   const currentSelectedCol = currentProject?.columns.find((c) => c.id === columnId);
-  const isCardCompleted = currentSelectedCol
-    ? Boolean(
-        currentSelectedCol.isCompletedColumn ||
-          currentSelectedCol.title.trim().toLowerCase().includes('conclu')
-      )
-    : Boolean(taskToEdit && isTaskInDoneColumn(taskToEdit, currentProject?.columns));
+  const isCardCompleted =
+    Boolean(taskToEdit?.isCompleted) || isColumnCompleted(currentSelectedCol);
   const isTaskCompleted = taskToEdit
     ? isTaskInDoneColumn(taskToEdit, currentProject?.columns)
     : false;
@@ -531,7 +530,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       projects.find((p) => p.id === effectiveProjectId) || currentProject;
     const effectiveColumnId = columnId || effectiveProject?.columns[0]?.id || '';
     const targetCol = effectiveProject?.columns.find((c) => c.id === effectiveColumnId);
-    const isCompleted = targetCol?.isCompletedColumn || false;
+    const isCompleted = isColumnCompleted(targetCol);
     const finalDueDate = computeFinalDueDate(dueDateDate, dueDateTime);
 
     const effectiveChecklist =
@@ -623,7 +622,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
     if (diff.columnId !== undefined) {
       const targetCol = effectiveProject?.columns.find((c) => c.id === diff.columnId);
-      diff.isCompleted = Boolean(targetCol?.isCompletedColumn);
+      diff.isCompleted = isColumnCompleted(targetCol);
     }
 
     baseTaskRef.current = {
@@ -1155,6 +1154,36 @@ export const TaskModal: React.FC<TaskModalProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 flex-wrap">
+            {taskToEdit && onToggleTaskComplete && currentUserRole !== 'viewer' && currentUserRole !== 'visualizador' && (
+              <button
+                type="button"
+                disabled={isCompletedBlocked}
+                onClick={() => {
+                  if (isCompletedBlocked) return;
+                  onToggleTaskComplete(taskToEdit.id);
+                }}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-bold rounded-lg border transition-all ${
+                  isCardCompleted
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                    : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300'
+                } ${isCompletedBlocked ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer active:scale-[0.98]'}`}
+                title={
+                  isCompletedBlocked
+                    ? 'Card concluído protegido: apenas Dono e Administrador podem alterar'
+                    : isCardCompleted
+                    ? 'Card concluído (clique para reabrir)'
+                    : 'Marcar card como concluído'
+                }
+              >
+                <CheckCircle2
+                  className={`w-3.5 h-3.5 ${
+                    isCardCompleted ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
+                  }`}
+                />
+                <span>{isCardCompleted ? 'Concluído' : 'Concluir'}</span>
+              </button>
+            )}
+
             {isInStock && canStock && (
               <button
                 type="button"

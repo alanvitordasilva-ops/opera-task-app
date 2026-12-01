@@ -32,6 +32,9 @@ import {
   canAccessStock,
   canModifyCompletedTask,
   isTaskInDoneColumn,
+  isColumnCompleted,
+  resolveCompletedDestination,
+  computeNextColumnOrder,
   canRegisterUser,
   sortWorkspacesByOrder,
   mergeTaskLists,
@@ -1543,7 +1546,8 @@ export default function App() {
     }
 
     const colId = taskData.columnId || targetProject?.columns.find((c) => !c.isArchived)?.id || targetProject?.columns[0]?.id || 'col-1';
-    const isCompleted = targetProject?.columns.find((c) => c.id === colId)?.isCompletedColumn || false;
+    const targetColObj = targetProject?.columns.find((c) => c.id === colId);
+    const isCompleted = isColumnCompleted(targetColObj);
 
     if (taskData.id) {
       // Edição parcial (campo a campo) de tarefa existente (U do CRUD Supabase)
@@ -1577,6 +1581,32 @@ export default function App() {
           candidateFields.completedAt = new Date().toISOString();
         } else if (!isCompleted && existingTask?.isCompleted) {
           candidateFields.completedAt = null;
+        }
+        if (existingTask && colId !== existingTask.columnId && taskData.order === undefined) {
+          candidateFields.order = computeNextColumnOrder(tasksRef.current, projId, colId, existingTask.id);
+        }
+      } else if (taskData.isCompleted === true && existingTask && !existingTask.isCompleted) {
+        // Mudança direta de status para concluído -> aplica roteamento automático com fallback seguro
+        const resolution = resolveCompletedDestination({
+          task: existingTask,
+          currentProject: targetProject,
+          workspaceProjects,
+        });
+        candidateFields.isCompleted = true;
+        candidateFields.completedAt = new Date().toISOString();
+        if (resolution.found && !resolution.alreadyAtDestination) {
+          if (resolution.projectId !== existingTask.projectId) {
+            candidateFields.projectId = resolution.projectId;
+          }
+          if (resolution.columnId !== existingTask.columnId) {
+            candidateFields.columnId = resolution.columnId;
+            candidateFields.order = computeNextColumnOrder(
+              tasksRef.current,
+              resolution.projectId,
+              resolution.columnId,
+              existingTask.id
+            );
+          }
         }
       }
 
@@ -2008,15 +2038,24 @@ export default function App() {
     }
 
     const targetCol = project?.columns.find((c) => c.id === targetColumnId);
-    const isCompleted = targetCol?.isCompletedColumn || false;
-    const completedAt = isCompleted && !targetTask.isCompleted ? new Date().toISOString() : targetTask.completedAt;
+    const isCompleted = isColumnCompleted(targetCol);
+    const completedAt = isCompleted
+      ? targetTask.completedAt || new Date().toISOString()
+      : null;
+    const nextOrder = computeNextColumnOrder(
+      tasksRef.current,
+      targetTask.projectId,
+      targetColumnId,
+      taskId
+    );
+    const nowIso = new Date().toISOString();
 
     const updatedActivities = [
       {
         id: `act-${Date.now()}`,
         userId: currentUser.id,
         action: `moveu para "${targetCol?.title || 'outra coluna'}"`,
-        timestamp: new Date().toISOString(),
+        timestamp: nowIso,
       },
       ...(targetTask.activities || []),
     ];
@@ -2027,21 +2066,39 @@ export default function App() {
         return {
           ...t,
           columnId: targetColumnId,
+          order: nextOrder,
           isCompleted,
           completedAt,
           activities: updatedActivities,
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowIso,
         };
       })
     );
 
-    // Atualização assíncrona na nuvem do Supabase
-    StorageService.updateTaskAsync(taskId, {
-      columnId: targetColumnId,
-      isCompleted,
-      completedAt,
-      activities: updatedActivities,
-    });
+    // Atualização parcial assíncrona na nuvem do Supabase
+    StorageService.updateTaskAsync(
+      taskId,
+      {
+        columnId: targetColumnId,
+        order: nextOrder,
+        isCompleted,
+        completedAt,
+        activities: updatedActivities,
+      },
+      {
+        ...targetTask,
+        columnId: targetColumnId,
+        order: nextOrder,
+        isCompleted,
+        completedAt,
+        activities: updatedActivities,
+        updatedAt: nowIso,
+      },
+      {
+        expectedUpdatedAt: targetTask.updatedAt,
+        baseTask: targetTask,
+      }
+    );
 
     recordActivity(
       `moveu a tarefa para "${targetCol?.title || 'outra coluna'}"`,
@@ -2096,8 +2153,8 @@ export default function App() {
       if (u.columnId !== t.columnId) {
         const project = projects.find((p) => p.id === t.projectId);
         const targetCol = project?.columns.find((c) => c.id === u.columnId);
-        isCompleted = targetCol?.isCompletedColumn || false;
-        completedAt = isCompleted && !t.isCompleted ? nowIso : t.completedAt;
+        isCompleted = isColumnCompleted(targetCol);
+        completedAt = isCompleted ? t.completedAt || nowIso : null;
         activities = [
           {
             id: `act-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`,
@@ -2164,10 +2221,13 @@ export default function App() {
   };
 
   const handleToggleTaskComplete = (taskId: string) => {
-    const targetTask = tasks.find((t) => t.id === taskId);
+    const targetTask =
+      tasksRef.current.find((t) => t.id === taskId) || tasks.find((t) => t.id === taskId);
     if (!targetTask) return;
 
-    const project = projects.find((p) => p.id === targetTask.projectId);
+    const project =
+      projects.find((p) => p.id === targetTask.projectId) ||
+      workspaceProjects.find((p) => p.id === targetTask.projectId);
     const isCurrentlyDone = isTaskInDoneColumn(targetTask, project?.columns);
 
     if (isCurrentlyDone && !canModifyCompletedTask(currentUserRole, isMaster)) {
@@ -2178,38 +2238,114 @@ export default function App() {
       return;
     }
 
-    const nextDone = !targetTask.isCompleted;
-    // Encontra coluna de conclusão ou primeira coluna
-    const activeCols = project?.columns.filter((c) => !c.isArchived) || project?.columns || [];
-    const completedCol = activeCols.find((c) => c.isCompletedColumn) || activeCols[activeCols.length - 1];
-    const initialCol = activeCols[0];
-    const nextColId = nextDone ? completedCol?.id || targetTask.columnId : initialCol?.id || targetTask.columnId;
-    const completedAt = nextDone ? new Date().toISOString() : null;
+    const nextDone = !isCurrentlyDone;
+    const nowIso = new Date().toISOString();
+    const activeCols = (project?.columns || []).filter((c) => c && !c.isArchived);
+    const currentCol = activeCols.find((c) => c.id === targetTask.columnId);
+
+    // Monta estritamente o patch parcial com os campos alterados
+    const partialUpdates: Partial<Task> = {
+      isCompleted: nextDone,
+      completedAt: nextDone ? nowIso : null,
+    };
+
+    let destinationNoticeLabel: string | null = null;
+
+    if (nextDone) {
+      const resolution = resolveCompletedDestination({
+        task: targetTask,
+        currentProject: project,
+        workspaceProjects,
+      });
+
+      // Só move se existir quadro/coluna correspondente e o card ainda não estiver lá
+      if (resolution.found && !resolution.alreadyAtDestination) {
+        if (resolution.projectId !== targetTask.projectId) {
+          partialUpdates.projectId = resolution.projectId;
+        }
+        if (resolution.columnId !== targetTask.columnId) {
+          partialUpdates.columnId = resolution.columnId;
+          partialUpdates.order = computeNextColumnOrder(
+            tasksRef.current,
+            resolution.projectId,
+            resolution.columnId,
+            taskId
+          );
+        }
+        destinationNoticeLabel = resolution.movedProject
+          ? `${resolution.projectName || 'Concluídos'} / ${resolution.columnTitle || ''}`.replace(/\s*\/\s*$/, '')
+          : resolution.columnTitle || 'Concluídos';
+      }
+      // Fallback seguro: se não existe coluna/quadro de concluídos, mantém exatamente onde está
+    } else {
+      // Ao reabrir: só move de volta se o card estiver atualmente em uma coluna de concluídos
+      if (currentCol && isColumnCompleted(currentCol)) {
+        const firstOpenCol = activeCols.find((c) => !isColumnCompleted(c));
+        if (firstOpenCol && firstOpenCol.id !== targetTask.columnId) {
+          partialUpdates.columnId = firstOpenCol.id;
+          partialUpdates.order = computeNextColumnOrder(
+            tasksRef.current,
+            targetTask.projectId,
+            firstOpenCol.id,
+            taskId
+          );
+        }
+      }
+    }
 
     setTasks((prev) =>
-      prev.map((t) => {
-        if (t.id !== taskId) return t;
-        return {
-          ...t,
-          isCompleted: nextDone,
-          columnId: nextColId,
-          completedAt,
-          updatedAt: new Date().toISOString(),
-        };
-      })
+      prev.map((t) =>
+        t.id === taskId
+          ? {
+              ...t,
+              ...partialUpdates,
+              updatedAt: nowIso,
+            }
+          : t
+      )
     );
 
-    // Atualização assíncrona no Supabase
-    StorageService.updateTaskAsync(taskId, {
-      isCompleted: nextDone,
-      columnId: nextColId,
-      completedAt,
-    });
+    // Mantém o modal aberto sincronizado caso o card concluído/reaberto esteja aberto na tela
+    setTaskToEdit((prev) =>
+      prev && prev.id === taskId
+        ? {
+            ...prev,
+            ...partialUpdates,
+            updatedAt: nowIso,
+          }
+        : prev
+    );
+
+    // Persistência estritamente parcial + sincronização em tempo real no Supabase
+    StorageService.updateTaskAsync(
+      taskId,
+      partialUpdates,
+      {
+        ...targetTask,
+        ...partialUpdates,
+        updatedAt: nowIso,
+      },
+      {
+        expectedUpdatedAt: targetTask.updatedAt,
+        baseTask: targetTask,
+      }
+    );
+
+    if (nextDone && destinationNoticeLabel) {
+      showToast({
+        type: 'success',
+        message: `Card concluído e movido para "${destinationNoticeLabel}".`,
+      });
+    }
 
     recordActivity(
-      nextDone ? 'concluiu a tarefa' : 'reabriu a tarefa',
+      nextDone
+        ? destinationNoticeLabel
+          ? `concluiu e moveu a tarefa para "${destinationNoticeLabel}"`
+          : 'concluiu a tarefa'
+        : 'reabriu a tarefa',
       targetTask.title,
-      targetTask.projectId,
+      partialUpdates.projectId || targetTask.projectId,
       targetTask.id,
       { workspaceId: targetTask.workspaceId }
     );
@@ -4220,6 +4356,7 @@ export default function App() {
         currentUserRole={currentUserRole}
         onSaveTask={handleSaveTask}
         onPatchChecklistItem={handlePatchChecklistItem}
+        onToggleTaskComplete={handleToggleTaskComplete}
         onDeleteTask={handleDeleteTask}
         onDuplicateTask={handleDuplicateTask}
         onArchiveTask={handleArchiveTask}
