@@ -1087,6 +1087,7 @@ const TASK_FIELD_LABELS: Record<string, string> = {
   attachments: 'anexos',
   frameColor: 'cor do card',
   fichaTecnica: 'Ficha de Requisição',
+  spreadsheet: 'planilha',
   isCompleted: 'status de conclusão',
   isInStock: 'estoque',
   isArchived: 'arquivamento',

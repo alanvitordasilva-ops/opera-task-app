@@ -543,6 +543,24 @@ export interface ProductionRecord {
   createdAt: string;
 }
 
+export interface CardSpreadsheetColumn {
+  id: string;
+  label: string;
+  width?: number;
+}
+
+export interface CardSpreadsheetRow {
+  id: string;
+  cells: Record<string, string>;
+}
+
+export interface CardSpreadsheet {
+  title?: string;
+  columns: CardSpreadsheetColumn[];
+  rows: CardSpreadsheetRow[];
+  updatedAt?: string;
+}
+
 export interface Task {
   id: string;
   tenantId?: string;
@@ -561,6 +579,7 @@ export interface Task {
   attachments?: TaskAttachment[];
   fichaTecnica?: FichaTecnica | null;
   productionRecords?: ProductionRecord[];
+  spreadsheet?: CardSpreadsheet | null;
   isCompleted: boolean;
   completedAt?: string | null;
   isInStock?: boolean;

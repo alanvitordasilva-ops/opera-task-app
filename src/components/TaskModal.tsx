@@ -12,6 +12,7 @@ import {
   FichaTecnica,
   ProductionRecord,
   ChecklistPatch,
+  CardSpreadsheet,
 } from '../types/index.ts';
 import {
   X,
@@ -80,11 +81,14 @@ import { ConfirmDeleteModal } from './ConfirmDeleteModal.tsx';
 import { ColorPicker } from './ColorPicker.tsx';
 import { FichaTecnicaModal } from './FichaTecnicaModal.tsx';
 import { ProductionModal } from './ProductionModal.tsx';
+import { CardSpreadsheetSection } from './CardSpreadsheetSection.tsx';
+import { hasSpreadsheetContent } from '../utils/spreadsheetPdf.ts';
 
 interface TaskModalProps {
   isOpen: boolean;
   onClose: () => void;
   taskToEdit?: Task | null;
+  workspaceName?: string;
   defaultColumnId?: string;
   defaultProjectId?: string;
   projects: Project[];
@@ -106,6 +110,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   isOpen,
   onClose,
   taskToEdit,
+  workspaceName = 'OperaTask',
   defaultColumnId,
   defaultProjectId,
   projects,
@@ -180,6 +185,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   // Produção & Cálculo Automático
   const [productionRecords, setProductionRecords] = useState<ProductionRecord[]>(
     taskToEdit?.productionRecords || []
+  );
+  const [spreadsheet, setSpreadsheet] = useState<CardSpreadsheet | null>(
+    taskToEdit?.spreadsheet || null
   );
   const [isProductionModalOpen, setIsProductionModalOpen] = useState(false);
   const [noFichaAlert, setNoFichaAlert] = useState<string | null>(null);
@@ -299,6 +307,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setFrameColor(taskToEdit.frameColor);
       setFichaTecnica(taskToEdit.fichaTecnica || null);
       setProductionRecords(taskToEdit.productionRecords || []);
+      setSpreadsheet(taskToEdit.spreadsheet || null);
       setShowAllProductionRecords(false);
       setIsInStock(Boolean(taskToEdit.isInStock));
       setStockedAt(taskToEdit.stockedAt || null);
@@ -329,6 +338,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setFrameColor(undefined);
       setFichaTecnica(null);
       setProductionRecords([]);
+      setSpreadsheet(null);
       setShowAllProductionRecords(false);
       setIsInStock(false);
       setStockedAt(null);
@@ -380,6 +390,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       'frameColor',
       'fichaTecnica',
       'productionRecords',
+      'spreadsheet',
       'isInStock',
       'stockedAt',
       'stockedByUserId',
@@ -482,6 +493,16 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setProductionRecords(taskToEdit.productionRecords || []);
     }
 
+    if ('spreadsheet' in remoteChangedFields) {
+      const prevSheetStr = JSON.stringify(prevBase.spreadsheet || null);
+      const localSheetStr = JSON.stringify(spreadsheet || null);
+      const nextSheetStr = JSON.stringify(taskToEdit.spreadsheet || null);
+      if (localSheetStr !== prevSheetStr && localSheetStr !== nextSheetStr) {
+        conflictedLabels.push(getTaskFieldLabel('spreadsheet'));
+      }
+      setSpreadsheet(taskToEdit.spreadsheet || null);
+    }
+
     if ('isInStock' in remoteChangedFields) {
       setIsInStock(Boolean(taskToEdit.isInStock));
       setStockedAt(taskToEdit.stockedAt || null);
@@ -542,6 +563,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       frameColor: frameColor || undefined,
       fichaTecnica: fichaTecnica || undefined,
       productionRecords: productionRecords || undefined,
+      spreadsheet: spreadsheet && hasSpreadsheetContent(spreadsheet) ? spreadsheet : undefined,
     };
   };
 
@@ -577,6 +599,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       frameColor: frameColor || undefined,
       fichaTecnica: fichaTecnica || null,
       productionRecords: productionRecords || [],
+      spreadsheet: spreadsheet || null,
       isInStock,
       stockedAt: isInStock ? stockedAt || null : null,
       stockedByUserId: isInStock ? stockedByUserId : undefined,
@@ -650,6 +673,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     frameColor,
     fichaTecnica,
     productionRecords,
+    spreadsheet,
     onPatchChecklistItem ? null : checklist,
   ]);
 
@@ -1833,6 +1857,33 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 )}
               </div>
             )}
+
+              {/* Planilha / Tabela Editável Estilo Excel com Exportação Condicional em PDF */}
+              <CardSpreadsheetSection
+                spreadsheet={spreadsheet}
+                onChange={(nextSheet) => setSpreadsheet(nextSheet)}
+                workspaceName={workspaceName}
+                projectName={currentProject?.name}
+                taskTitle={title.trim() || taskToEdit?.title || 'Card sem título'}
+                dueDateText={(() => {
+                  const finalDue = computeFinalDueDate(dueDateDate, dueDateTime);
+                  const info = finalDue ? formatDueDatePTBR(finalDue) : null;
+                  return info && (info.hasDate || info.hasTime) ? info.fullText : undefined;
+                })()}
+                assigneesText={
+                  assigneeIds.length > 0
+                    ? assigneeIds
+                        .map((uid) => workspaceMembers.find((m) => m.id === uid)?.name)
+                        .filter(Boolean)
+                        .join(', ') || 'Não atribuído'
+                    : 'Não atribuído'
+                }
+                isReadOnly={
+                  isCompletedBlocked ||
+                  currentUserRole === 'viewer' ||
+                  currentUserRole === 'visualizador'
+                }
+              />
 
               {/* Galeria de Anexos e Mídia - mesmo estilo e fundo de Descrição & Detalhes */}
               <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 space-y-3">

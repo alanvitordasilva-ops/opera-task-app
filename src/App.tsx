@@ -1697,6 +1697,18 @@ export default function App() {
           }
         }
 
+        // 3b. Planilha / Tabela editável do card
+        if (taskData.spreadsheet !== undefined) {
+          const prevSheetStr = JSON.stringify(existingTask.spreadsheet || null);
+          const nextSheetStr = JSON.stringify(taskData.spreadsheet || null);
+          if (prevSheetStr !== nextSheetStr) {
+            loggedActions.push({
+              action: 'atualizou a planilha da tarefa',
+              dedupeWindowMs: 8000,
+            });
+          }
+        }
+
         // 4. Mudança de projeto ou coluna dentro do modal
         if (projId !== existingTask.projectId) {
           loggedActions.push({
@@ -1863,6 +1875,7 @@ export default function App() {
         frameColor: taskData.frameColor,
         fichaTecnica: taskData.fichaTecnica,
         productionRecords: taskData.productionRecords,
+        spreadsheet: taskData.spreadsheet || null,
         isCompleted,
         isInStock: Boolean(taskData.isInStock),
         stockedAt: taskData.isInStock ? taskData.stockedAt || nowIso : null,
@@ -2258,6 +2271,17 @@ export default function App() {
       title: `${originalTask.title} (cópia)`,
       checklist: duplicatedChecklist,
       attachments: duplicatedAttachments,
+      spreadsheet: originalTask.spreadsheet
+        ? {
+            ...originalTask.spreadsheet,
+            columns: (originalTask.spreadsheet.columns || []).map((c) => ({ ...c })),
+            rows: (originalTask.spreadsheet.rows || []).map((r, rIdx) => ({
+              id: `row-${Date.now()}-${rIdx}`,
+              cells: { ...(r.cells || {}) },
+            })),
+            updatedAt: new Date().toISOString(),
+          }
+        : null,
       comments: [], // Não copiar comentários
       activities: [
         {
@@ -4186,6 +4210,7 @@ export default function App() {
         isOpen={isTaskModalOpen}
         onClose={() => setIsTaskModalOpen(false)}
         taskToEdit={taskToEdit}
+        workspaceName={currentWorkspace.name}
         defaultColumnId={defaultColumnId}
         defaultProjectId={selectedProjectId !== 'all' ? selectedProjectId : activeProject?.id}
         projects={workspaceProjects}

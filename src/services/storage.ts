@@ -3488,6 +3488,7 @@ export const StorageService = {
           'attachments',
           'fichaTecnica',
           'productionRecords',
+          'spreadsheet',
           'isCompleted',
           'completedAt',
           'isInStock',

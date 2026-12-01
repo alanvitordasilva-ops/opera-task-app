@@ -1457,6 +1457,7 @@ export class SupabaseService {
       'frame_color',
       'ficha_tecnica',
       'production_records',
+      'spreadsheet',
       'is_in_stock',
       'stocked_at',
       'stocked_by_user_id',
@@ -1539,6 +1540,17 @@ export class SupabaseService {
       }),
       fichaTecnica: row.ficha_tecnica ? (typeof row.ficha_tecnica === 'string' ? JSON.parse(row.ficha_tecnica) : row.ficha_tecnica) : null,
       productionRecords: parseJsonField(row.production_records, []),
+      spreadsheet: row.spreadsheet
+        ? typeof row.spreadsheet === 'string'
+          ? (() => {
+              try {
+                return JSON.parse(row.spreadsheet);
+              } catch {
+                return null;
+              }
+            })()
+          : row.spreadsheet
+        : null,
       isCompleted: Boolean(row.is_completed),
       completedAt: row.completed_at || null,
       isInStock: Boolean(row.is_in_stock),
@@ -1572,6 +1584,7 @@ export class SupabaseService {
     if (task.attachments !== undefined) row.attachments = task.attachments;
     if (task.fichaTecnica !== undefined) row.ficha_tecnica = task.fichaTecnica;
     if (task.productionRecords !== undefined) row.production_records = task.productionRecords;
+    if (task.spreadsheet !== undefined) row.spreadsheet = task.spreadsheet;
     if (task.isCompleted !== undefined) row.is_completed = Boolean(task.isCompleted);
     if (task.completedAt !== undefined) row.completed_at = task.completedAt;
     if (task.isInStock !== undefined) row.is_in_stock = Boolean(task.isInStock);
@@ -2772,6 +2785,9 @@ CREATE TABLE IF NOT EXISTS public.cards (
   comments JSONB DEFAULT '[]'::jsonb,
   activities JSONB DEFAULT '[]'::jsonb,
   attachments JSONB DEFAULT '[]'::jsonb,
+  ficha_tecnica JSONB DEFAULT NULL,
+  production_records JSONB DEFAULT '[]'::jsonb,
+  spreadsheet JSONB DEFAULT NULL,
   is_completed BOOLEAN DEFAULT FALSE,
   completed_at TIMESTAMPTZ,
   is_archived BOOLEAN DEFAULT FALSE,
@@ -2780,6 +2796,10 @@ CREATE TABLE IF NOT EXISTS public.cards (
   created_at TIMESTAMPTZ DEFAULT NOW(),
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS ficha_tecnica JSONB DEFAULT NULL;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS production_records JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS spreadsheet JSONB DEFAULT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_cards_project ON public.cards(project_id);
 CREATE INDEX IF NOT EXISTS idx_cards_workspace ON public.cards(workspace_id);
@@ -2800,6 +2820,9 @@ CREATE TABLE IF NOT EXISTS public.tasks (
   comments JSONB DEFAULT '[]'::jsonb,
   activities JSONB DEFAULT '[]'::jsonb,
   attachments JSONB DEFAULT '[]'::jsonb,
+  ficha_tecnica JSONB DEFAULT NULL,
+  production_records JSONB DEFAULT '[]'::jsonb,
+  spreadsheet JSONB DEFAULT NULL,
   is_completed BOOLEAN DEFAULT FALSE,
   completed_at TIMESTAMPTZ,
   is_archived BOOLEAN DEFAULT FALSE,
@@ -2808,6 +2831,10 @@ CREATE TABLE IF NOT EXISTS public.tasks (
   created_at TIMESTAMPTZ DEFAULT NOW(),
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS ficha_tecnica JSONB DEFAULT NULL;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS production_records JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS spreadsheet JSONB DEFAULT NULL;
 
 CREATE TABLE IF NOT EXISTS public.tags (
   id TEXT PRIMARY KEY,
