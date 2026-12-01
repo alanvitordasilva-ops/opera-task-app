@@ -1045,6 +1045,32 @@ export function mergeTaskRecord(existing: Task, incoming: Task): Task {
     }
   }
 
+  // Proteção de anexos: nunca sobrescrever uma URL persistente (nuvem/servidor/data) com uma URL temporária blob:
+  if (Array.isArray(winner.attachments) && winner.attachments.length > 0) {
+    const otherAttachments = incomingIsNewer ? existing.attachments : incoming.attachments;
+    if (Array.isArray(otherAttachments) && otherAttachments.length > 0) {
+      const otherById = new Map(otherAttachments.filter((a) => a?.id).map((a) => [a.id, a]));
+      const isEphemeral = (u?: string) =>
+        !u || /^(blob:|file:|content:|capacitor:|ph:|assets-library:)/i.test(u.trim());
+
+      winner.attachments = winner.attachments.map((att) => {
+        if (!att?.id) return att;
+        const alt = otherById.get(att.id);
+        if (alt && isEphemeral(att.url) && !isEphemeral(alt.url)) {
+          return {
+            ...att,
+            url: alt.url,
+            thumbnailUrl: !isEphemeral(alt.thumbnailUrl) ? alt.thumbnailUrl : alt.url,
+            storageBucket: att.storageBucket || alt.storageBucket,
+            storagePath: att.storagePath || alt.storagePath,
+            storageProvider: alt.storageProvider || att.storageProvider,
+          };
+        }
+        return att;
+      });
+    }
+  }
+
   return winner;
 }
 

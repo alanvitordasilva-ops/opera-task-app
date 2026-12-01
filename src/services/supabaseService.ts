@@ -1515,7 +1515,28 @@ export class SupabaseService {
       checklist: parseJsonField(row.checklist, []),
       comments: parseJsonField(row.comments, []),
       activities: parseJsonField(row.activities, []),
-      attachments: parseJsonField(row.attachments, []),
+      attachments: parseJsonField(row.attachments, []).map((att: any) => {
+        if (!att || typeof att !== 'object') return att;
+        const mime = String(att.type || '').toLowerCase();
+        const nameLower = String(att.name || '').toLowerCase();
+        const urlLower = String(att.url || '').toLowerCase();
+        const inferredCategory =
+          att.mediaCategory ||
+          (mime.startsWith('image/') ||
+          urlLower.startsWith('data:image/') ||
+          /\.(jpg|jpeg|png|webp|gif|heic|heif|avif)(\?|$)/.test(nameLower) ||
+          /\.(jpg|jpeg|png|webp|gif|heic|heif|avif)(\?|$)/.test(urlLower)
+            ? 'image'
+            : mime.startsWith('video/') || /\.(mp4|mov|webm)(\?|$)/.test(nameLower)
+            ? 'video'
+            : mime.startsWith('audio/') || /\.(mp3|wav|m4a|ogg)(\?|$)/.test(nameLower)
+            ? 'audio'
+            : 'document');
+        return {
+          ...att,
+          mediaCategory: inferredCategory,
+        };
+      }),
       fichaTecnica: row.ficha_tecnica ? (typeof row.ficha_tecnica === 'string' ? JSON.parse(row.ficha_tecnica) : row.ficha_tecnica) : null,
       productionRecords: parseJsonField(row.production_records, []),
       isCompleted: Boolean(row.is_completed),
@@ -2463,6 +2484,216 @@ export class SupabaseService {
     }
   }
 
+  // ==========================================================================
+  // SUPABASE STORAGE: UPLOAD, URL PÚBLICA/ASSINADA E EXCLUSÃO DE ANEXOS
+  // ==========================================================================
+  static readonly CARD_ATTACHMENTS_BUCKET = 'card-attachments';
+
+  /**
+   * Extrai bucket e caminho de uma URL do Supabase Storage (public, sign ou authenticated).
+   */
+  static parseStorageLocation(url?: string | null): { bucket: string; path: string } | null {
+    if (!url || typeof url !== 'string') return null;
+    try {
+      const parsed = new URL(url);
+      const match = parsed.pathname.match(
+        /\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/]+)\/(.+)$/
+      );
+      if (match && match[1] && match[2]) {
+        return {
+          bucket: decodeURIComponent(match[1]),
+          path: decodeURIComponent(match[2]),
+        };
+      }
+    } catch {
+      // URL relativa ou inválida
+    }
+    return null;
+  }
+
+  /**
+   * Faz upload de anexo de card (imagem/vídeo/áudio) para o Supabase Storage.
+   * Valida se a URL pública está acessível; caso o bucket seja privado, gera URL assinada.
+   */
+  static async uploadCardAttachment(
+    fileOrBlob: Blob,
+    options: {
+      attachmentId: string;
+      fileName: string;
+      contentType: string;
+      workspaceId?: string;
+      projectId?: string;
+      taskId?: string;
+    }
+  ): Promise<{
+    success: boolean;
+    url?: string;
+    storageBucket?: string;
+    storagePath?: string;
+    isSignedUrl?: boolean;
+    error?: string;
+  }> {
+    const client = this.getClient();
+    if (!client) {
+      return { success: false, error: 'Supabase não configurado' };
+    }
+
+    const bucket = this.CARD_ATTACHMENTS_BUCKET;
+    const sanitizeSegment = (val: string, fallback: string) =>
+      (val || fallback)
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .slice(0, 80) || fallback;
+
+    const wsSeg = sanitizeSegment(options.workspaceId || 'workspace', 'workspace');
+    const projSeg = sanitizeSegment(options.projectId || 'board', 'board');
+    const taskSeg = sanitizeSegment(options.taskId || 'card', 'card');
+    const cleanFileName = sanitizeSegment(options.fileName || 'anexo', 'anexo');
+    const storagePath = `${wsSeg}/${projSeg}/${taskSeg}/${options.attachmentId}-${cleanFileName}`;
+    const contentType = options.contentType || fileOrBlob.type || 'application/octet-stream';
+
+    try {
+      const { error: uploadErr } = await client.storage
+        .from(bucket)
+        .upload(storagePath, fileOrBlob, {
+          contentType,
+          cacheControl: '31536000',
+          upsert: true,
+        });
+
+      if (uploadErr) {
+        console.warn('[SupabaseService] Upload direto no Storage falhou:', uploadErr.message);
+        return { success: false, error: uploadErr.message };
+      }
+
+      const { data: pubData } = client.storage.from(bucket).getPublicUrl(storagePath);
+      const publicUrl = pubData?.publicUrl || '';
+
+      // Verifica se a URL pública responde (detecta bucket privado ou bloqueio de política SELECT)
+      if (publicUrl) {
+        let publicAccessible = true;
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 3500);
+          const headRes = await fetch(publicUrl, {
+            method: 'HEAD',
+            signal: controller.signal,
+          });
+          clearTimeout(timeoutId);
+          if (headRes.status === 400 || headRes.status === 401 || headRes.status === 403 || headRes.status === 404) {
+            publicAccessible = false;
+          }
+        } catch {
+          // Em caso de erro de rede/CORS no HEAD, tenta gerar signed URL como precaução somente se necessário
+          publicAccessible = true;
+        }
+
+        if (publicAccessible) {
+          return {
+            success: true,
+            url: publicUrl,
+            storageBucket: bucket,
+            storagePath,
+            isSignedUrl: false,
+          };
+        }
+      }
+
+      // Bucket privado: gera URL assinada válida (30 dias) e mantém storagePath para renovação automática
+      const { data: signedData, error: signedErr } = await client.storage
+        .from(bucket)
+        .createSignedUrl(storagePath, 60 * 60 * 24 * 30);
+
+      if (!signedErr && signedData?.signedUrl) {
+        return {
+          success: true,
+          url: signedData.signedUrl,
+          storageBucket: bucket,
+          storagePath,
+          isSignedUrl: true,
+        };
+      }
+
+      if (publicUrl) {
+        return {
+          success: true,
+          url: publicUrl,
+          storageBucket: bucket,
+          storagePath,
+          isSignedUrl: false,
+        };
+      }
+
+      return { success: false, error: signedErr?.message || 'Não foi possível obter URL do anexo' };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Erro no upload para Supabase Storage' };
+    }
+  }
+
+  /**
+   * Obtém uma URL válida (pública ou assinada renovada) para um objeto do Supabase Storage.
+   */
+  static async getFreshAttachmentUrl(
+    bucket: string,
+    storagePath: string,
+    preferSigned: boolean = false
+  ): Promise<string | null> {
+    const client = this.getClient();
+
+    if (client) {
+      try {
+        if (preferSigned) {
+          const { data: signedData, error: signedErr } = await client.storage
+            .from(bucket)
+            .createSignedUrl(storagePath, 60 * 60 * 24 * 7);
+          if (!signedErr && signedData?.signedUrl) {
+            return signedData.signedUrl;
+          }
+        } else {
+          const { data: pubData } = client.storage.from(bucket).getPublicUrl(storagePath);
+          if (pubData?.publicUrl) {
+            return pubData.publicUrl;
+          }
+        }
+      } catch (err) {
+        console.warn('[SupabaseService] Falha ao obter URL renovada no cliente:', err);
+      }
+    }
+
+    // Fallback via rota de servidor (utiliza SUPABASE_SERVICE_ROLE_KEY quando bucket é privado/RLS restrito)
+    try {
+      const res = await fetch('/api/media/signed-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bucket, path: storagePath }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.success && data?.url) {
+          return data.url;
+        }
+      }
+    } catch {
+      // Ignora erro de rede no fallback
+    }
+
+    return null;
+  }
+
+  /**
+   * Remove um anexo do Supabase Storage quando excluído do card.
+   */
+  static async deleteCardAttachment(bucket: string, storagePath: string): Promise<void> {
+    const client = this.getClient();
+    if (!client || !bucket || !storagePath) return;
+    try {
+      await client.storage.from(bucket).remove([storagePath]);
+    } catch (err) {
+      console.warn('[SupabaseService] Aviso ao remover anexo do Storage:', err);
+    }
+  }
+
   // Gerar SQL completo para criação de tabelas no Supabase SQL Editor
   static getSchemaSQL(): string {
     return `-- ============================================================================
@@ -2763,6 +2994,62 @@ DO $$
 BEGIN
   ALTER PUBLICATION supabase_realtime ADD TABLE public.profiles;
 EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+-- 11. Supabase Storage: Bucket público e políticas RLS para anexos de cards (imagens, vídeos e áudios)
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'card-attachments',
+  'card-attachments',
+  true,
+  104857600,
+  ARRAY[
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+    'image/heic',
+    'image/heif',
+    'image/avif',
+    'video/mp4',
+    'video/quicktime',
+    'video/webm',
+    'audio/mpeg',
+    'audio/mp3',
+    'audio/wav',
+    'audio/m4a',
+    'audio/x-m4a',
+    'audio/ogg',
+    'audio/webm'
+  ]
+)
+ON CONFLICT (id) DO UPDATE
+SET public = true,
+    file_size_limit = EXCLUDED.file_size_limit,
+    allowed_mime_types = EXCLUDED.allowed_mime_types;
+
+DO $$
+BEGIN
+  DROP POLICY IF EXISTS "OperaTask card attachments public read" ON storage.objects;
+  CREATE POLICY "OperaTask card attachments public read"
+    ON storage.objects FOR SELECT
+    USING (bucket_id = 'card-attachments');
+
+  DROP POLICY IF EXISTS "OperaTask card attachments insert" ON storage.objects;
+  CREATE POLICY "OperaTask card attachments insert"
+    ON storage.objects FOR INSERT
+    WITH CHECK (bucket_id = 'card-attachments');
+
+  DROP POLICY IF EXISTS "OperaTask card attachments update" ON storage.objects;
+  CREATE POLICY "OperaTask card attachments update"
+    ON storage.objects FOR UPDATE
+    USING (bucket_id = 'card-attachments')
+    WITH CHECK (bucket_id = 'card-attachments');
+
+  DROP POLICY IF EXISTS "OperaTask card attachments delete" ON storage.objects;
+  CREATE POLICY "OperaTask card attachments delete"
+    ON storage.objects FOR DELETE
+    USING (bucket_id = 'card-attachments');
 END $$;
 `;
   }

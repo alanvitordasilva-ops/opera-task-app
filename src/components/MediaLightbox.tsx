@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { TaskAttachment } from '../types/index.ts';
 import { X, Download, ZoomIn, ZoomOut, RotateCw, Film, Image as ImageIcon } from 'lucide-react';
+import { AttachmentImage } from './AttachmentImage.tsx';
+import { MediaStorageService } from '../services/mediaStorage.ts';
 
 interface MediaLightboxProps {
   attachment: TaskAttachment | null;
@@ -10,6 +12,7 @@ interface MediaLightboxProps {
 export const MediaLightbox: React.FC<MediaLightboxProps> = ({ attachment, onClose }) => {
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
+  const [resolvedUrl, setResolvedUrl] = useState<string>('');
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -22,14 +25,49 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({ attachment, onClos
   useEffect(() => {
     setZoom(1);
     setRotation(0);
+    if (!attachment) {
+      setResolvedUrl('');
+      return;
+    }
+    let active = true;
+    MediaStorageService.resolveDisplayUrl(attachment)
+      .then((url) => {
+        if (active && url) setResolvedUrl(url);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [attachment]);
 
   if (!attachment) return null;
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
+    const targetUrl = resolvedUrl || (await MediaStorageService.resolveDisplayUrl(attachment)) || attachment.url;
+    if (!targetUrl) return;
+    try {
+      if (targetUrl.startsWith('http://') || targetUrl.startsWith('https://')) {
+        const res = await fetch(targetUrl);
+        if (res.ok) {
+          const blob = await res.blob();
+          const objUrl = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = objUrl;
+          a.download = attachment.name;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+          return;
+        }
+      }
+    } catch {
+      // Fallback direto
+    }
     const a = document.createElement('a');
-    a.href = attachment.url;
+    a.href = targetUrl;
     a.download = attachment.name;
+    a.rel = 'noopener noreferrer';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -126,16 +164,22 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({ attachment, onClos
         <div className="flex-1 overflow-auto flex items-center justify-center p-4 bg-slate-950/40 min-h-[300px]">
           {isVideo ? (
             <video
-              src={attachment.url}
+              src={resolvedUrl || attachment.url}
               controls
               autoPlay
+              playsInline
               className="max-h-[75vh] max-w-full rounded-xl shadow-lg"
             />
           ) : (
-            <div className="overflow-auto max-h-[75vh] flex items-center justify-center">
-              <img
-                src={attachment.url}
+            <div className="overflow-auto max-h-[75vh] w-full flex items-center justify-center">
+              <AttachmentImage
+                attachment={attachment}
                 alt={attachment.name}
+                variant="lightbox"
+                loading="eager"
+                allowRetryButton
+                onResolvedUrl={(u) => setResolvedUrl(u)}
+                containerClassName="relative w-full min-h-[240px] max-h-[75vh] flex items-center justify-center"
                 style={{
                   transform: `scale(${zoom}) rotate(${rotation}deg)`,
                   transition: 'transform 0.15s ease-out',

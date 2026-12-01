@@ -45,6 +45,8 @@ import {
 import { ConfirmDeleteModal } from './ConfirmDeleteModal.tsx';
 import { UserAvatar } from './UserAvatar.tsx';
 import { ColorPicker } from './ColorPicker.tsx';
+import { AttachmentImage } from './AttachmentImage.tsx';
+import { isImageAttachment } from '../services/mediaStorage.ts';
 
 export interface TaskReorderUpdate {
   id: string;
@@ -1510,7 +1512,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                 const dueInfo = formatDueDatePTBR(task.dueDate);
                 const checklistInfo = calculateChecklistProgress(task.checklist);
                 const isDragging = draggedTaskId === task.id;
-                const coverImage = task.attachments?.find((a) => a.mediaCategory === 'image');
+                const coverImage = task.attachments?.find((a) => isImageAttachment(a));
                 const cardBorderColor = task.frameColor || projectBorderColor;
                 const isCardInDone = isTaskInDoneColumn(task, columns);
                 const isActionBlocked = isCardInDone && !canModifyCompletedTask(currentUserRole, isMaster);
@@ -1852,14 +1854,14 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
 
                     {/* Capa de Mídia padronizada (se houver foto anexada) */}
                     {coverImage && (
-                      <div className="w-full h-16 md:h-18 rounded-lg overflow-hidden mb-1.5 bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 relative group/thumb">
-                        <img
-                          src={coverImage.url}
+                      <div className="w-full h-24 md:h-28 rounded-lg overflow-hidden mb-1.5 bg-slate-100 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 relative group/thumb">
+                        <AttachmentImage
+                          attachment={coverImage}
                           alt={coverImage.name}
+                          variant="cover"
                           className="w-full h-full object-cover transition-transform duration-300 group-hover/thumb:scale-105"
-                          loading="lazy"
                         />
-                        <div className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded text-[8px] font-bold bg-zinc-950/80 text-white backdrop-blur-2xs border border-zinc-700/50">
+                        <div className="pointer-events-none absolute bottom-1 right-1 px-1.5 py-0.5 rounded text-[8px] font-bold bg-zinc-950/80 text-white backdrop-blur-2xs border border-zinc-700/50">
                           {(task.attachments?.length || 0) > 1 ? `+${task.attachments?.length} mídias` : 'Foto'}
                         </div>
                       </div>
@@ -2372,6 +2374,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                         const isCardInDone = isTaskInDoneColumn(task, columns);
                         const isActionBlocked =
                           isCardInDone && !canModifyCompletedTask(currentUserRole, isMaster);
+                        const coverImage = task.attachments?.find((a) => isImageAttachment(a));
                         const hasChecklist = Boolean(task.checklist && task.checklist.length > 0);
                         const hasMetaRow =
                           Boolean(task.description) ||
@@ -2390,6 +2393,19 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                               isOverview ? 'px-2.5 py-2' : 'px-3 py-2.5 min-h-[56px]'
                             }`}
                           >
+                            {coverImage && (
+                              <div className={`w-full ${isOverview ? 'h-20' : 'h-28'} rounded-lg overflow-hidden mb-2 bg-slate-100 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700/80 relative`}>
+                                <AttachmentImage
+                                  attachment={coverImage}
+                                  alt={coverImage.name}
+                                  variant="cover"
+                                  className="w-full h-full object-cover"
+                                />
+                                <div className="pointer-events-none absolute bottom-1 right-1 px-1.5 py-0.5 rounded text-[9px] font-bold bg-zinc-950/80 text-white backdrop-blur-2xs border border-zinc-700/50">
+                                  {(task.attachments?.length || 0) > 1 ? `+${task.attachments?.length} mídias` : 'Foto'}
+                                </div>
+                              </div>
+                            )}
                             <div className="flex items-start gap-2">
                               <button
                                 type="button"

@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import { formatTimeAgoPTBR } from '../utils/helpers.ts';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal.tsx';
+import { AttachmentImage } from './AttachmentImage.tsx';
+import { MediaStorageService, isImageAttachment } from '../services/mediaStorage.ts';
 
 interface MediaItemCardProps {
   attachment: TaskAttachment;
@@ -42,7 +44,26 @@ export const MediaItemCard: React.FC<MediaItemCardProps> = ({
   const [audioProgress, setAudioProgress] = useState(0);
   const [currentTime, setCurrentTime] = useState('0:00');
   const [duration, setDuration] = useState('0:00');
+  const [resolvedMediaUrl, setResolvedMediaUrl] = useState<string>(attachment.url || '');
   const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  const isImage = isImageAttachment(attachment);
+  const isVideo = !isImage && attachment.mediaCategory === 'video';
+  const isAudio = !isImage && !isVideo && attachment.mediaCategory === 'audio';
+
+  useEffect(() => {
+    let active = true;
+    MediaStorageService.resolveDisplayUrl(attachment)
+      .then((url) => {
+        if (active && url) {
+          setResolvedMediaUrl(url);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [attachment.id, attachment.url, attachment.storagePath]);
 
   // Audio player handlers
   const togglePlayAudio = () => {
@@ -80,18 +101,36 @@ export const MediaItemCard: React.FC<MediaItemCardProps> = ({
     setCurrentTime('0:00');
   };
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
+    const targetUrl = resolvedMediaUrl || (await MediaStorageService.resolveDisplayUrl(attachment)) || attachment.url;
+    if (!targetUrl) return;
+    try {
+      if (targetUrl.startsWith('http://') || targetUrl.startsWith('https://')) {
+        const res = await fetch(targetUrl);
+        if (res.ok) {
+          const blob = await res.blob();
+          const objUrl = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = objUrl;
+          a.download = attachment.name;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+          return;
+        }
+      }
+    } catch {
+      // Fallback direto se CORS bloquear fetch
+    }
     const a = document.createElement('a');
-    a.href = attachment.url;
+    a.href = targetUrl;
     a.download = attachment.name;
+    a.rel = 'noopener noreferrer';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
   };
-
-  const isImage = attachment.mediaCategory === 'image';
-  const isVideo = attachment.mediaCategory === 'video';
-  const isAudio = attachment.mediaCategory === 'audio';
 
   return (
     <div className="group bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-slate-200 dark:border-slate-700 p-3 shadow-xs hover:border-slate-300 dark:hover:border-slate-600 transition-all flex flex-col gap-2.5">
@@ -188,19 +227,21 @@ export const MediaItemCard: React.FC<MediaItemCardProps> = ({
 
       {/* Pré-visualização Específica por Tipo de Mídia */}
 
-      {/* 1. Imagem: Miniatura com Zoom no Hover e clique para Lightbox */}
+      {/* 1. Imagem: Miniatura com Zoom no Hover, resolução automática na nuvem e clique para Lightbox */}
       {isImage && (
         <div
           onClick={() => onOpenLightbox(attachment)}
-          className="relative group/preview w-full h-32 bg-slate-100 dark:bg-slate-900 rounded-lg overflow-hidden cursor-pointer border border-slate-200/60 dark:border-slate-700/60 flex items-center justify-center"
+          className="relative group/preview w-full h-36 sm:h-40 bg-slate-100 dark:bg-slate-900 rounded-lg overflow-hidden cursor-pointer border border-slate-200/60 dark:border-slate-700/60 flex items-center justify-center"
         >
-          <img
-            src={attachment.url}
+          <AttachmentImage
+            attachment={attachment}
             alt={attachment.name}
+            variant="preview"
+            allowRetryButton
+            onResolvedUrl={(u) => setResolvedMediaUrl(u)}
             className="w-full h-full object-cover transition-transform duration-300 group-hover/preview:scale-105"
-            loading="lazy"
           />
-          <div className="absolute inset-0 bg-slate-950/30 opacity-0 group-hover/preview:opacity-100 transition-opacity flex items-center justify-center gap-1.5 text-white text-xs font-semibold backdrop-blur-2xs">
+          <div className="pointer-events-none absolute inset-0 bg-slate-950/30 opacity-0 group-hover/preview:opacity-100 transition-opacity flex items-center justify-center gap-1.5 text-white text-xs font-semibold backdrop-blur-2xs">
             <Maximize2 className="w-4 h-4" />
             <span>Ver ampliado</span>
           </div>
@@ -211,8 +252,9 @@ export const MediaItemCard: React.FC<MediaItemCardProps> = ({
       {isVideo && (
         <div className="w-full rounded-lg overflow-hidden bg-slate-950 border border-slate-200 dark:border-slate-700">
           <video
-            src={attachment.url}
+            src={resolvedMediaUrl || attachment.url}
             controls
+            playsInline
             preload="metadata"
             className="w-full max-h-48 object-contain"
           />
@@ -224,7 +266,7 @@ export const MediaItemCard: React.FC<MediaItemCardProps> = ({
         <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 space-y-2">
           <audio
             ref={audioRef}
-            src={attachment.url}
+            src={resolvedMediaUrl || attachment.url}
             onTimeUpdate={handleAudioTimeUpdate}
             onEnded={handleAudioEnded}
             onLoadedMetadata={handleAudioTimeUpdate}

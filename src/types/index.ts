@@ -494,6 +494,9 @@ export interface TaskAttachment {
   thumbnailUrl?: string;
   duration?: number;
   order?: number;
+  storageBucket?: string;
+  storagePath?: string;
+  storageProvider?: 'supabase' | 'server' | 'inline' | 'local';
 }
 
 export type UnidadeMedida = 'Kg' | 'g' | 'Litros' | 'ml';

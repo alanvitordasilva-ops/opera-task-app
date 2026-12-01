@@ -1018,14 +1018,38 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     commentInputRef.current?.focus();
   };
 
-  // Gestão de Anexos
+  // Gestão de Anexos (persiste imediatamente como atualização parcial ao adicionar/remover/reordenar)
+  const persistAttachmentsImmediately = (nextAttachments: TaskAttachment[]) => {
+    if (!taskToEdit) return;
+    if (baseTaskRef.current) {
+      baseTaskRef.current = {
+        ...baseTaskRef.current,
+        attachments: nextAttachments,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    onSaveTask({
+      id: taskToEdit.id,
+      attachments: nextAttachments,
+    });
+  };
+
   const handleAttachmentAdded = (newAtt: TaskAttachment) => {
-    setAttachments((prev) => [...prev, newAtt]);
+    setAttachments((prev) => {
+      const next = [...prev.filter((a) => a.id !== newAtt.id), newAtt];
+      queueMicrotask(() => persistAttachmentsImmediately(next));
+      return next;
+    });
   };
 
   const handleDeleteAttachment = async (id: string) => {
-    await MediaStorageService.deleteMedia(id);
-    setAttachments((prev) => prev.filter((a) => a.id !== id));
+    const target = attachments.find((a) => a.id === id);
+    await MediaStorageService.deleteMedia(id, target);
+    setAttachments((prev) => {
+      const next = prev.filter((a) => a.id !== id);
+      queueMicrotask(() => persistAttachmentsImmediately(next));
+      return next;
+    });
   };
 
   const handleMoveAttachmentUp = (index: number) => {
@@ -1035,6 +1059,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       const temp = copy[index];
       copy[index] = copy[index - 1];
       copy[index - 1] = temp;
+      queueMicrotask(() => persistAttachmentsImmediately(copy));
       return copy;
     });
   };
@@ -1046,6 +1071,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       const temp = copy[index];
       copy[index] = copy[index + 1];
       copy[index + 1] = temp;
+      queueMicrotask(() => persistAttachmentsImmediately(copy));
       return copy;
     });
   };
@@ -1819,8 +1845,13 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   </div>
                 </div>
 
-                {/* Uploader com Drag & Drop */}
-                <MediaUploader onAttachmentAdded={handleAttachmentAdded} />
+                {/* Uploader com Drag & Drop e Upload Persistente na Nuvem */}
+                <MediaUploader
+                  onAttachmentAdded={handleAttachmentAdded}
+                  workspaceId={taskToEdit?.workspaceId || currentProject?.workspaceId}
+                  projectId={projectId || currentProject?.id}
+                  taskId={taskToEdit?.id}
+                />
 
                 {/* Lista de Itens de Mídia com Reordenação e Miniaturas */}
                 {attachments.length > 0 && (

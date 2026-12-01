@@ -1550,6 +1550,252 @@ function operataskRealtimePlugin() {
           return;
         }
 
+        // API: Upload de Mídia para Supabase Storage (Admin) ou Armazenamento Local Persistente no Servidor
+        if (url === '/api/media/upload' && req.method === 'POST') {
+          res.setHeader('Content-Type', 'application/json');
+          try {
+            const body = await parseJsonBody(req);
+            const {
+              attachmentId,
+              fileName,
+              contentType,
+              base64Data,
+              workspaceId,
+              projectId,
+              taskId,
+            } = body || {};
+
+            if (!attachmentId || !base64Data || typeof base64Data !== 'string') {
+              res.statusCode = 400;
+              res.end(JSON.stringify({ success: false, error: 'Dados de upload inválidos.' }));
+              return;
+            }
+
+            const cleanMime = String(contentType || 'application/octet-stream').toLowerCase().trim();
+            const allowedPrefixes = ['image/', 'video/', 'audio/'];
+            if (
+              cleanMime === 'image/svg+xml' ||
+              cleanMime === 'text/html' ||
+              !allowedPrefixes.some((p) => cleanMime.startsWith(p))
+            ) {
+              res.statusCode = 400;
+              res.end(JSON.stringify({ success: false, error: 'Tipo de mídia não permitido.' }));
+              return;
+            }
+
+            const rawBase64 = base64Data.includes(',') ? base64Data.split(',')[1] : base64Data;
+            const buffer = Buffer.from(rawBase64, 'base64');
+            if (!buffer.length || buffer.length > 35 * 1024 * 1024) {
+              res.statusCode = 413;
+              res.end(JSON.stringify({ success: false, error: 'Arquivo excede o limite de upload.' }));
+              return;
+            }
+
+            const sanitizeSeg = (v: string, fb: string) =>
+              String(v || fb)
+                .normalize('NFD')
+                .replace(/[\u0300-\u036f]/g, '')
+                .replace(/[^a-zA-Z0-9._-]/g, '_')
+                .slice(0, 80) || fb;
+
+            const safeId = sanitizeSeg(attachmentId, `att-${Date.now()}`);
+            const safeName = sanitizeSeg(fileName || 'anexo', 'anexo');
+            const wsSeg = sanitizeSeg(workspaceId || 'workspace', 'workspace');
+            const projSeg = sanitizeSeg(projectId || 'board', 'board');
+            const taskSeg = sanitizeSeg(taskId || 'card', 'card');
+
+            // 1. Tenta Supabase Storage via Service Role Key se configurado no ambiente
+            const sbUrl = (
+              process.env.NEXT_PUBLIC_SUPABASE_URL ||
+              process.env.SUPABASE_URL ||
+              process.env.VITE_SUPABASE_URL ||
+              ''
+            ).trim();
+            const sbServiceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+
+            if (sbUrl && sbServiceKey) {
+              try {
+                const { createClient } = await import('@supabase/supabase-js');
+                const adminClient = createClient(sbUrl, sbServiceKey, {
+                  auth: { autoRefreshToken: false, persistSession: false },
+                });
+                const bucketName = 'card-attachments';
+                try {
+                  const { data: existingBucket } = await adminClient.storage.getBucket(bucketName);
+                  if (!existingBucket) {
+                    await adminClient.storage.createBucket(bucketName, {
+                      public: true,
+                      fileSizeLimit: 104857600,
+                    });
+                  } else if (!existingBucket.public) {
+                    await adminClient.storage.updateBucket(bucketName, { public: true });
+                  }
+                } catch {
+                  try {
+                    await adminClient.storage.createBucket(bucketName, {
+                      public: true,
+                      fileSizeLimit: 104857600,
+                    });
+                  } catch {}
+                }
+
+                const storagePath = `${wsSeg}/${projSeg}/${taskSeg}/${safeId}-${safeName}`;
+                const { error: upErr } = await adminClient.storage
+                  .from(bucketName)
+                  .upload(storagePath, buffer, {
+                    contentType: cleanMime,
+                    cacheControl: '31536000',
+                    upsert: true,
+                  });
+
+                if (!upErr) {
+                  const { data: pubData } = adminClient.storage
+                    .from(bucketName)
+                    .getPublicUrl(storagePath);
+                  if (pubData?.publicUrl) {
+                    res.end(
+                      JSON.stringify({
+                        success: true,
+                        url: pubData.publicUrl,
+                        storageBucket: bucketName,
+                        storagePath,
+                        storageProvider: 'supabase',
+                      })
+                    );
+                    return;
+                  }
+                }
+              } catch (sbErr) {
+                console.warn('[OperaTask Media] Fallback para disco local após aviso Supabase:', sbErr);
+              }
+            }
+
+            // 2. Fallback persistente no servidor local (.operatask_uploads) acessível por todos os dispositivos na rede/URL
+            const uploadsDir = path.resolve(process.cwd(), '.operatask_uploads');
+            if (!fs.existsSync(uploadsDir)) {
+              fs.mkdirSync(uploadsDir, { recursive: true });
+            }
+            const extMatch = safeName.match(/\.([a-zA-Z0-9]{2,6})$/);
+            const extFromMime = cleanMime.split('/')[1]?.replace('jpeg', 'jpg')?.replace(/[^a-z0-9]/g, '') || 'bin';
+            const ext = extMatch ? extMatch[1].toLowerCase() : extFromMime;
+            const diskFileName = `${safeId}.${ext}`;
+            const diskFilePath = path.join(uploadsDir, diskFileName);
+            fs.writeFileSync(diskFilePath, buffer);
+
+            res.end(
+              JSON.stringify({
+                success: true,
+                url: `/api/media/${encodeURIComponent(diskFileName)}`,
+                storageProvider: 'server',
+              })
+            );
+            return;
+          } catch (err: any) {
+            res.statusCode = 500;
+            res.end(JSON.stringify({ success: false, error: err?.message || 'Erro no upload.' }));
+            return;
+          }
+        }
+
+        // API: Gerar URL assinada renovada para objetos privados no Supabase Storage
+        if (url === '/api/media/signed-url' && req.method === 'POST') {
+          res.setHeader('Content-Type', 'application/json');
+          try {
+            const body = await parseJsonBody(req);
+            const bucket = String(body?.bucket || 'card-attachments').trim();
+            const storagePath = String(body?.path || '').trim();
+            if (!bucket || !storagePath || storagePath.includes('..')) {
+              res.statusCode = 400;
+              res.end(JSON.stringify({ success: false, error: 'Parâmetros inválidos.' }));
+              return;
+            }
+            const sbUrl = (
+              process.env.NEXT_PUBLIC_SUPABASE_URL ||
+              process.env.SUPABASE_URL ||
+              process.env.VITE_SUPABASE_URL ||
+              ''
+            ).trim();
+            const sbServiceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+            if (!sbUrl || !sbServiceKey) {
+              res.statusCode = 503;
+              res.end(JSON.stringify({ success: false, error: 'Supabase Admin indisponível.' }));
+              return;
+            }
+            const { createClient } = await import('@supabase/supabase-js');
+            const adminClient = createClient(sbUrl, sbServiceKey, {
+              auth: { autoRefreshToken: false, persistSession: false },
+            });
+            const { data: signedData } = await adminClient.storage
+              .from(bucket)
+              .createSignedUrl(storagePath, 60 * 60 * 24 * 7);
+            if (signedData?.signedUrl) {
+              res.end(JSON.stringify({ success: true, url: signedData.signedUrl }));
+              return;
+            }
+            const { data: pubData } = adminClient.storage.from(bucket).getPublicUrl(storagePath);
+            if (pubData?.publicUrl) {
+              res.end(JSON.stringify({ success: true, url: pubData.publicUrl }));
+              return;
+            }
+            res.statusCode = 404;
+            res.end(JSON.stringify({ success: false, error: 'Mídia não encontrada.' }));
+            return;
+          } catch (err: any) {
+            res.statusCode = 500;
+            res.end(JSON.stringify({ success: false, error: err?.message || 'Erro ao assinar URL.' }));
+            return;
+          }
+        }
+
+        // API: Servir arquivos de mídia persistidos no servidor local (compatível com Web, Android e iOS)
+        if (url.startsWith('/api/media/') && (req.method === 'GET' || req.method === 'HEAD')) {
+          const requestedFile = decodeURIComponent(url.replace('/api/media/', '').split('?')[0] || '');
+          const safeFile = path.basename(requestedFile);
+          if (!safeFile || safeFile !== requestedFile || safeFile.includes('..')) {
+            res.statusCode = 400;
+            res.end('Invalid filename');
+            return;
+          }
+          const uploadsDir = path.resolve(process.cwd(), '.operatask_uploads');
+          const filePath = path.join(uploadsDir, safeFile);
+          if (!fs.existsSync(filePath)) {
+            res.statusCode = 404;
+            res.end('Not found');
+            return;
+          }
+          const ext = path.extname(safeFile).toLowerCase();
+          const mimeMap: Record<string, string> = {
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.png': 'image/png',
+            '.webp': 'image/webp',
+            '.gif': 'image/gif',
+            '.avif': 'image/avif',
+            '.heic': 'image/heic',
+            '.heif': 'image/heif',
+            '.mp4': 'video/mp4',
+            '.mov': 'video/quicktime',
+            '.webm': 'video/webm',
+            '.mp3': 'audio/mpeg',
+            '.wav': 'audio/wav',
+            '.m4a': 'audio/mp4',
+            '.ogg': 'audio/ogg',
+          };
+          const stat = fs.statSync(filePath);
+          res.setHeader('Content-Type', mimeMap[ext] || 'application/octet-stream');
+          res.setHeader('Content-Length', String(stat.size));
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+          if (req.method === 'HEAD') {
+            res.statusCode = 200;
+            res.end();
+            return;
+          }
+          fs.createReadStream(filePath).pipe(res);
+          return;
+        }
+
         // API: Health Check
         if (url === '/api/realtime/health') {
           res.setHeader('Content-Type', 'application/json');

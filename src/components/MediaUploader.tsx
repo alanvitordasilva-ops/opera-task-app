@@ -5,10 +5,19 @@ import { UploadCloud, Image, Film, Music, AlertCircle, Loader2, Check } from 'lu
 
 interface MediaUploaderProps {
   onAttachmentAdded: (attachment: TaskAttachment) => void;
+  workspaceId?: string;
+  projectId?: string;
+  taskId?: string;
   className?: string;
 }
 
-export const MediaUploader: React.FC<MediaUploaderProps> = ({ onAttachmentAdded, className = '' }) => {
+export const MediaUploader: React.FC<MediaUploaderProps> = ({
+  onAttachmentAdded,
+  workspaceId,
+  projectId,
+  taskId,
+  className = '',
+}) => {
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -30,7 +39,7 @@ export const MediaUploader: React.FC<MediaUploaderProps> = ({ onAttachmentAdded,
 
     for (let i = 0; i < fileArray.length; i++) {
       const file = fileArray[i];
-      setUploadStatus(`Processando ${i + 1} de ${fileArray.length}: ${file.name}...`);
+      setUploadStatus(`Enviando ${i + 1} de ${fileArray.length}: ${file.name}...`);
 
       const { valid, error } = validateMediaFile(file);
       if (!valid) {
@@ -39,11 +48,15 @@ export const MediaUploader: React.FC<MediaUploaderProps> = ({ onAttachmentAdded,
       }
 
       try {
-        const attachment = await MediaStorageService.processAndStoreFile(file, (percent) => {
-          const stepBase = (i / fileArray.length) * 100;
-          const stepWeight = 100 / fileArray.length;
-          setUploadProgress(Math.round(stepBase + (percent / 100) * stepWeight));
-        });
+        const attachment = await MediaStorageService.processAndStoreFile(
+          file,
+          (percent) => {
+            const stepBase = (i / fileArray.length) * 100;
+            const stepWeight = 100 / fileArray.length;
+            setUploadProgress(Math.round(stepBase + (percent / 100) * stepWeight));
+          },
+          { workspaceId, projectId, taskId }
+        );
 
         onAttachmentAdded(attachment);
         successCount++;
@@ -111,7 +124,7 @@ export const MediaUploader: React.FC<MediaUploaderProps> = ({ onAttachmentAdded,
           ref={fileInputRef}
           type="file"
           multiple
-          accept="image/*,video/*,audio/*"
+          accept="image/*,.heic,.heif,video/*,audio/*"
           className="hidden"
           onChange={handleFileInputChange}
           disabled={isUploading}
