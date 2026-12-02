@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { Task, Project, User, Workspace } from '../types/index.ts';
 import {
   CheckCircle2,
@@ -10,6 +11,9 @@ import {
   Award,
   Layers,
   ArrowRight,
+  X,
+  MessageSquare,
+  Info,
 } from 'lucide-react';
 import {
   isTaskOverdue,
@@ -53,12 +57,12 @@ export const TeamDashboardView: React.FC<TeamDashboardViewProps> = ({
     const memberOverdue = memberTasks.filter((t) => isTaskOverdue(t)).length;
     const memberPending = memberTasks.length - memberCompleted;
 
-    // Atividades / comentários / checklists realizados para ranking de atividade
-    let activityScore = memberCompleted * 3 + memberPending * 1;
+    // Pontuação real de atividade: concluídas (+3), comentários (+2) e em andamento (+1)
+    let commentsCount = 0;
     activeTasks.forEach((t) => {
-      const userComments = t.comments?.filter((c) => c.authorId === member.id).length || 0;
-      activityScore += userComments * 2;
+      commentsCount += t.comments?.filter((c) => c.authorId === member.id).length || 0;
     });
+    const activityScore = memberCompleted * 3 + commentsCount * 2 + memberPending * 1;
 
     return {
       member,
@@ -66,6 +70,7 @@ export const TeamDashboardView: React.FC<TeamDashboardViewProps> = ({
       pending: memberPending,
       completed: memberCompleted,
       overdue: memberOverdue,
+      commentsCount,
       activityScore,
     };
   });
@@ -74,6 +79,107 @@ export const TeamDashboardView: React.FC<TeamDashboardViewProps> = ({
   const mostActiveMembers = [...workloadByMember].sort(
     (a, b) => b.activityScore - a.activityScore
   );
+
+  // Estado da janela informativa (popover no desktop / mini-modal no mobile)
+  const [selectedScoreMemberId, setSelectedScoreMemberId] = useState<string | null>(null);
+  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number; isMobile: boolean } | null>(null);
+  const activeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  const selectedMemberMetrics = selectedScoreMemberId
+    ? mostActiveMembers.find((item) => item.member.id === selectedScoreMemberId) || null
+    : null;
+
+  const closeScorePopover = useCallback(() => {
+    setSelectedScoreMemberId(null);
+    setPopoverPos(null);
+    activeTriggerRef.current = null;
+  }, []);
+
+  const updatePopoverPosition = useCallback((anchorEl: HTMLButtonElement | null) => {
+    if (typeof window === 'undefined') return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const isMobile = vw < 640;
+
+    if (isMobile || !anchorEl) {
+      setPopoverPos({ top: 0, left: 0, isMobile: true });
+      return;
+    }
+
+    const rect = anchorEl.getBoundingClientRect();
+    const popoverWidth = 280;
+    const estimatedHeight = 230;
+    const margin = 12;
+
+    let left = rect.right - popoverWidth;
+    if (left < margin) left = margin;
+    if (left + popoverWidth > vw - margin) left = vw - popoverWidth - margin;
+
+    const spaceBelow = vh - rect.bottom;
+    let top = rect.bottom + 8;
+    if (spaceBelow < estimatedHeight + margin && rect.top > estimatedHeight + margin) {
+      top = rect.top - estimatedHeight - 8;
+    }
+    if (top < margin) top = margin;
+
+    setPopoverPos({ top, left, isMobile: false });
+  }, []);
+
+  const handleToggleScorePopover = (
+    memberId: string,
+    event: React.MouseEvent<HTMLButtonElement>
+  ) => {
+    event.stopPropagation();
+    if (selectedScoreMemberId === memberId) {
+      closeScorePopover();
+      return;
+    }
+    const triggerEl = event.currentTarget;
+    activeTriggerRef.current = triggerEl;
+    setSelectedScoreMemberId(memberId);
+    updatePopoverPosition(triggerEl);
+  };
+
+  useEffect(() => {
+    if (!selectedScoreMemberId) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        closeScorePopover();
+      }
+    };
+
+    const handlePointerDown = (e: MouseEvent | TouchEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (popoverRef.current?.contains(target)) return;
+      if (activeTriggerRef.current?.contains(target)) return;
+      closeScorePopover();
+    };
+
+    const handleViewportChange = () => {
+      if (window.innerWidth < 640) {
+        setPopoverPos({ top: 0, left: 0, isMobile: true });
+      } else if (activeTriggerRef.current) {
+        updatePopoverPosition(activeTriggerRef.current);
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('touchstart', handlePointerDown, { passive: true });
+    window.addEventListener('resize', handleViewportChange);
+    window.addEventListener('scroll', handleViewportChange, true);
+
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('touchstart', handlePointerDown);
+      window.removeEventListener('resize', handleViewportChange);
+      window.removeEventListener('scroll', handleViewportChange, true);
+    };
+  }, [selectedScoreMemberId, closeScorePopover, updatePopoverPosition]);
 
   return (
     <div className="space-y-6 pb-12 max-w-6xl mx-auto">
@@ -352,9 +458,20 @@ export const TeamDashboardView: React.FC<TeamDashboardViewProps> = ({
                   </div>
 
                   <div className="text-right shrink-0">
-                    <span className="text-xs font-bold text-blue-600 dark:text-blue-400 px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900/40">
-                      {activityScore} pts
-                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => handleToggleScorePopover(member.id, e)}
+                      aria-expanded={selectedScoreMemberId === member.id}
+                      aria-haspopup="dialog"
+                      title="Ver como a pontuação é calculada"
+                      className={`inline-flex items-center justify-center gap-1 min-h-[32px] px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer select-none transition-all border touch-manipulation ${
+                        selectedScoreMemberId === member.id
+                          ? 'bg-blue-600 text-white border-blue-600 shadow-xs ring-2 ring-blue-500/30'
+                          : 'text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-900/40 hover:bg-blue-100/80 dark:hover:bg-blue-900/50 hover:border-blue-300 dark:hover:border-blue-700 active:scale-[0.97]'
+                      }`}
+                    >
+                      <span>{activityScore} pts</span>
+                    </button>
                   </div>
                 </div>
               );
@@ -439,6 +556,188 @@ export const TeamDashboardView: React.FC<TeamDashboardViewProps> = ({
           })}
         </div>
       </div>
+      {/* Janela informativa de critério de pontuação (Popover no desktop / Mini-modal no mobile) */}
+      {selectedMemberMetrics &&
+        popoverPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          popoverPos.isMobile ? (
+            <div
+              className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-slate-950/40 backdrop-blur-[1px]"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Critério de pontuação"
+              onClick={closeScorePopover}
+            >
+              <div
+                ref={popoverRef}
+                onClick={(e) => e.stopPropagation()}
+                className="w-full max-w-[310px] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/90 shadow-2xl p-4 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
+                      <Info className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                      <span>Como a pontuação funciona</span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                      {selectedMemberMetrics.member.name}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={closeScorePopover}
+                    aria-label="Fechar janela de pontuação"
+                    className="p-1.5 -mr-1 -mt-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <ul className="space-y-2 text-xs">
+                  <li className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                      <span>Tarefa concluída</span>
+                    </span>
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-[11px] text-slate-400">
+                        {selectedMemberMetrics.completed}×
+                      </span>
+                      <span className="font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 px-1.5 py-0.5 rounded-md">
+                        +3 pts
+                      </span>
+                    </span>
+                  </li>
+                  <li className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+                      <MessageSquare className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                      <span>Comentário em tarefa</span>
+                    </span>
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-[11px] text-slate-400">
+                        {selectedMemberMetrics.commentsCount}×
+                      </span>
+                      <span className="font-bold text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/50 px-1.5 py-0.5 rounded-md">
+                        +2 pts
+                      </span>
+                    </span>
+                  </li>
+                  <li className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+                      <Clock className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                      <span>Tarefa em andamento</span>
+                    </span>
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-[11px] text-slate-400">
+                        {selectedMemberMetrics.pending}×
+                      </span>
+                      <span className="font-bold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded-md">
+                        +1 pt
+                      </span>
+                    </span>
+                  </li>
+                </ul>
+
+                <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                  <span className="font-semibold text-slate-500 dark:text-slate-400">
+                    Pontuação total
+                  </span>
+                  <span className="font-extrabold text-blue-600 dark:text-blue-400">
+                    {selectedMemberMetrics.activityScore} pts
+                  </span>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div
+              ref={popoverRef}
+              role="dialog"
+              aria-label="Critério de pontuação"
+              style={{
+                position: 'fixed',
+                top: `${popoverPos.top}px`,
+                left: `${popoverPos.left}px`,
+              }}
+              className="z-[120] w-[280px] rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/90 shadow-xl p-3.5 space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
+                    <Info className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                    <span>Como a pontuação funciona</span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                    {selectedMemberMetrics.member.name}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={closeScorePopover}
+                  aria-label="Fechar janela de pontuação"
+                  className="p-1 -mr-1 -mt-1 rounded-md text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <ul className="space-y-1.5 text-xs">
+                <li className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                    <span>Tarefa concluída</span>
+                  </span>
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    <span className="text-[11px] text-slate-400">
+                      {selectedMemberMetrics.completed}×
+                    </span>
+                    <span className="font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 px-1.5 py-0.5 rounded-md">
+                      +3 pts
+                    </span>
+                  </span>
+                </li>
+                <li className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+                    <MessageSquare className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                    <span>Comentário em tarefa</span>
+                  </span>
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    <span className="text-[11px] text-slate-400">
+                      {selectedMemberMetrics.commentsCount}×
+                    </span>
+                    <span className="font-bold text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/50 px-1.5 py-0.5 rounded-md">
+                      +2 pts
+                    </span>
+                  </span>
+                </li>
+                <li className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+                    <Clock className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                    <span>Tarefa em andamento</span>
+                  </span>
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    <span className="text-[11px] text-slate-400">
+                      {selectedMemberMetrics.pending}×
+                    </span>
+                    <span className="font-bold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded-md">
+                      +1 pt
+                    </span>
+                  </span>
+                </li>
+              </ul>
+
+              <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                <span className="font-semibold text-slate-500 dark:text-slate-400">
+                  Pontuação total
+                </span>
+                <span className="font-extrabold text-blue-600 dark:text-blue-400">
+                  {selectedMemberMetrics.activityScore} pts
+                </span>
+              </div>
+            </div>
+          ),
+          document.body
+        )}
     </div>
   );
 };
