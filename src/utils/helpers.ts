@@ -1,4 +1,16 @@
-import { Priority, WorkspaceRole, Task, Project, ChecklistItem, ChecklistPatch, User, WorkspaceActivity } from '../types/index.ts';
+import {
+  Priority,
+  WorkspaceRole,
+  Task,
+  Project,
+  ChecklistItem,
+  ChecklistPatch,
+  User,
+  WorkspaceActivity,
+  ProductionRecord,
+  StockWithdrawalRecord,
+  StockWithdrawalLog,
+} from '../types/index.ts';
 
 export const PRIORITY_CONFIG: Record<
   Priority,
@@ -1661,5 +1673,259 @@ export function mergeActivityLists(
     .sort((a, b) => getTs(b) - getTs(a))
     .slice(0, maxItems);
 }
+
+/**
+ * Formata quantidades de estoque em pt-BR sem ruído de ponto flutuante (ex.: 150 -> "150", 12.5 -> "12,5").
+ */
+export function formatStockQty(value: number): string {
+  if (!Number.isFinite(value)) return '0';
+  const rounded = Math.round(value * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : String(rounded).replace('.', ',');
+}
+
+export interface TaskStockBalance {
+  hasQuantity: boolean;
+  available: number;
+  originalQty: number;
+  unit: string;
+  base: number;
+  fator: number;
+  hasWithdrawals: boolean;
+  latestRecord: ProductionRecord | null;
+}
+
+/**
+ * Obtém o saldo atual disponível em estoque de um card a partir do registro de produção mais recente.
+ */
+export function getTaskStockBalance(task: Pick<Task, 'productionRecords'>): TaskStockBalance {
+  const latestRecord =
+    Array.isArray(task.productionRecords) && task.productionRecords.length > 0
+      ? task.productionRecords[0]
+      : null;
+
+  if (!latestRecord) {
+    return {
+      hasQuantity: false,
+      available: 0,
+      originalQty: 0,
+      unit: 'Lotes / Receitas',
+      base: 1,
+      fator: 0,
+      hasWithdrawals: false,
+      latestRecord: null,
+    };
+  }
+
+  const rawQty = Number(latestRecord.quantidadeDesejada);
+  const available = Number.isFinite(rawQty) && rawQty > 0 ? Math.round(rawQty * 1e6) / 1e6 : 0;
+  const base =
+    Number.isFinite(Number(latestRecord.quantidadeBase)) && Number(latestRecord.quantidadeBase) > 0
+      ? Number(latestRecord.quantidadeBase)
+      : 1;
+  const rawOriginal = Number(latestRecord.quantidadeOriginalProduzida);
+  const originalQty =
+    Number.isFinite(rawOriginal) && rawOriginal > 0 ? rawOriginal : available;
+  const fator =
+    Number.isFinite(Number(latestRecord.fator)) && Number(latestRecord.fator) >= 0
+      ? Number(latestRecord.fator)
+      : Math.round((available / base) * 1e6) / 1e6;
+  const hasWithdrawals =
+    (Array.isArray(latestRecord.retiradasEstoque) && latestRecord.retiradasEstoque.length > 0) ||
+    (originalQty > 0 && available < originalQty);
+
+  return {
+    hasQuantity: available > 0,
+    available,
+    originalQty,
+    unit: latestRecord.unidadeProducao || 'Lotes / Receitas',
+    base,
+    fator,
+    hasWithdrawals,
+    latestRecord,
+  };
+}
+
+export interface StockWithdrawalResult {
+  valid: boolean;
+  depleted: boolean;
+  previous: number;
+  withdrawn: number;
+  remaining: number;
+  unit: string;
+  updatedRecords?: ProductionRecord[];
+  partialUpdates: Partial<Task>;
+}
+
+/**
+ * Calcula a subtração segura de estoque de um card e gera o patch estritamente parcial para o Supabase.
+ * - Se saldo restante > 0: mantém o card na aba Estoque enviando apenas `productionRecords` e `updatedAt`.
+ * - Se saldo restante === 0 (ou card sem quantidade): sinaliza `depleted: true` para seguir o fluxo de exclusão.
+ */
+export function applyStockWithdrawal(
+  task: Task,
+  withdrawQuantity: number | undefined,
+  user?: Pick<User, 'id' | 'name'> | null,
+  nowIso: string = new Date().toISOString()
+): StockWithdrawalResult {
+  const balance = getTaskStockBalance(task);
+
+  // Card sem quantidade registrada: retirada completa integral
+  if (!balance.hasQuantity || !balance.latestRecord || withdrawQuantity === undefined) {
+    return {
+      valid: true,
+      depleted: true,
+      previous: balance.available,
+      withdrawn: balance.available,
+      remaining: 0,
+      unit: balance.unit,
+      partialUpdates: {
+        isInStock: false,
+        stockedAt: null,
+        stockedByUserId: undefined,
+        stockedByUserName: undefined,
+        updatedAt: nowIso,
+      },
+    };
+  }
+
+  const normalizedQty = Math.round(Number(withdrawQuantity) * 1e6) / 1e6;
+  if (!Number.isFinite(normalizedQty) || normalizedQty <= 0 || normalizedQty > balance.available) {
+    return {
+      valid: false,
+      depleted: false,
+      previous: balance.available,
+      withdrawn: 0,
+      remaining: balance.available,
+      unit: balance.unit,
+      partialUpdates: {},
+    };
+  }
+
+  const remaining = Math.max(0, Math.round((balance.available - normalizedQty) * 1e6) / 1e6);
+  const nextFator = Math.max(0, Math.round((remaining / balance.base) * 1e6) / 1e6);
+  const originalQty = balance.latestRecord.quantidadeOriginalProduzida ?? balance.available;
+
+  const withdrawalLog: StockWithdrawalRecord = {
+    id: `wd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    quantidade: normalizedQty,
+    saldoAnterior: balance.available,
+    saldoRestante: remaining,
+    userId: user?.id,
+    userName: user?.name,
+    createdAt: nowIso,
+  };
+
+  const updatedLatest: ProductionRecord = {
+    ...balance.latestRecord,
+    quantidadeDesejada: remaining,
+    fator: nextFator,
+    quantidadeOriginalProduzida: originalQty,
+    retiradasEstoque: [withdrawalLog, ...(balance.latestRecord.retiradasEstoque || [])],
+  };
+
+  const updatedRecords = [updatedLatest, ...(task.productionRecords || []).slice(1)];
+  const depleted = remaining <= 0;
+
+  // Patch estritamente parcial: se ainda houver saldo, envia apenas `productionRecords` + `updatedAt`
+  const partialUpdates: Partial<Task> = depleted
+    ? {
+        productionRecords: updatedRecords,
+        isInStock: false,
+        stockedAt: null,
+        stockedByUserId: undefined,
+        stockedByUserName: undefined,
+        updatedAt: nowIso,
+      }
+    : {
+        productionRecords: updatedRecords,
+        updatedAt: nowIso,
+      };
+
+  return {
+    valid: true,
+    depleted,
+    previous: balance.available,
+    withdrawn: normalizedQty,
+    remaining,
+    unit: balance.unit,
+    updatedRecords,
+    partialUpdates,
+  };
+}
+
+/**
+ * Constrói o registro estruturado de retirada de estoque para o quadro "Registros"
+ * ANTES de atualizar ou excluir o card.
+ */
+export function buildStockWithdrawalLog(
+  task: Task,
+  result: StockWithdrawalResult,
+  user?: Pick<User, 'id' | 'name'> | null,
+  nowIso: string = new Date().toISOString()
+): StockWithdrawalLog {
+  const itemName = task.fichaTecnica?.nomeItem?.trim() || task.title || 'Item em estoque';
+  return {
+    id: `stock-reg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    workspaceId: task.workspaceId,
+    boardId: task.projectId,
+    taskId: task.id,
+    taskTitle: task.title || itemName,
+    itemName,
+    withdrawalType: result.depleted ? 'full' : 'partial',
+    quantityWithdrawn: result.withdrawn,
+    quantityPrevious: result.previous,
+    quantityRemaining: result.depleted ? 0 : result.remaining,
+    unit: result.unit || 'Lotes / Receitas',
+    userId: user?.id,
+    userName: user?.name || 'Usuário',
+    createdAt: nowIso,
+  };
+}
+
+/**
+ * Mescla idempotente por ID dos registros de retirada de estoque ordenados do mais recente ao mais antigo.
+ */
+export function mergeStockWithdrawalLogs(
+  baseLogs: StockWithdrawalLog[],
+  incomingLogs: StockWithdrawalLog[],
+  deletedWorkspaceIds?: Iterable<string>,
+  maxItems: number = 500
+): StockWithdrawalLog[] {
+  const deletedWsSet = new Set<string>(deletedWorkspaceIds ? Array.from(deletedWorkspaceIds) : []);
+  const map = new Map<string, StockWithdrawalLog>();
+
+  const ingest = (list?: StockWithdrawalLog[]) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (!item || !item.id) continue;
+      if (item.workspaceId && deletedWsSet.has(item.workspaceId)) continue;
+      const existing = map.get(item.id);
+      if (!existing) {
+        map.set(item.id, item);
+      } else {
+        map.set(item.id, {
+          ...existing,
+          ...item,
+          userName: item.userName || existing.userName,
+          itemName: item.itemName || existing.itemName,
+          taskTitle: item.taskTitle || existing.taskTitle,
+        });
+      }
+    }
+  };
+
+  ingest(baseLogs);
+  ingest(incomingLogs);
+
+  const getTs = (entry: StockWithdrawalLog): number => {
+    const parsed = Date.parse(entry.createdAt || '');
+    return Number.isNaN(parsed) ? 0 : parsed;
+  };
+
+  return Array.from(map.values())
+    .sort((a, b) => getTs(b) - getTs(a))
+    .slice(0, maxItems);
+}
+
 
 

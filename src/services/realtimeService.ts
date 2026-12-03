@@ -23,6 +23,7 @@ import {
   markWorkspaceDeleted,
   mergeProjectColumns,
   mergeActivityLists,
+  mergeStockWithdrawalLogs,
 } from '../utils/helpers.ts';
 
 export type SyncEntity =
@@ -35,7 +36,8 @@ export type SyncEntity =
   | 'activities'
   | 'notifications'
   | 'clients'
-  | 'subscription_plans';
+  | 'subscription_plans'
+  | 'stock_withdrawals';
 
 export interface SyncMessage<T = any> {
   type: 'SYNC_UPDATE' | 'INITIAL_STATE' | 'PING' | 'PONG';
@@ -67,6 +69,7 @@ const ENTITY_TO_STORAGE_KEY: Record<SyncEntity, string> = {
   notifications: 'operatask_clean_v1_notifications',
   clients: 'operatask_clean_v1_clients',
   subscription_plans: 'operatask_clean_v1_subscription_plans',
+  stock_withdrawals: 'operatask_clean_v1_stock_withdrawals',
 };
 
 const STORAGE_KEY_TO_ENTITY: Record<string, SyncEntity> = Object.entries(ENTITY_TO_STORAGE_KEY).reduce(
@@ -370,15 +373,21 @@ class RealtimeServiceImpl {
       }
 
       if (curWsId) {
-        const [projRes, taskRes] = await Promise.all([
+        const [projRes, taskRes, stockLogRes] = await Promise.all([
           StorageService.fetchProjectsCloud(curWsId),
           StorageService.fetchTasksCloud(curWsId, curProjId),
+          StorageService.fetchStockWithdrawalsCloud(curWsId, curProjId),
         ]);
         if (projRes.success && Array.isArray(projRes.projects)) {
           this.notifyEntityListeners('projects', projRes.projects, { action: 'cloud_resync' });
         }
         if (taskRes.success && Array.isArray(taskRes.tasks)) {
           this.notifyEntityListeners('tasks', taskRes.tasks, { action: 'cloud_resync' });
+        }
+        if (stockLogRes.success && Array.isArray(stockLogRes.records)) {
+          this.notifyEntityListeners('stock_withdrawals', stockLogRes.records, {
+            action: 'cloud_resync',
+          });
         }
       }
 
@@ -717,6 +726,18 @@ class RealtimeServiceImpl {
             this.handleSupabaseProfileChange(payload);
           }
         )
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'stock_withdrawal_records',
+            filter: projId ? `board_id=eq.${projId}` : `workspace_id=eq.${wsId}`,
+          },
+          (payload: any) => {
+            this.handleSupabaseStockWithdrawalChange(payload);
+          }
+        )
         .subscribe((status: string) => {
           // Ignora callbacks de canais já substituídos
           if (this.supabaseChannel !== channel) return;
@@ -884,6 +905,35 @@ class RealtimeServiceImpl {
       });
     } catch (e) {
       console.warn('Erro ao processar alteração postgres_changes (profiles):', e);
+    }
+  }
+
+  /**
+   * Atualização idempotente dos registros de retirada de estoque recebidos via Supabase Realtime.
+   */
+  private handleSupabaseStockWithdrawalChange(payload: any) {
+    try {
+      const eventType = String(payload?.eventType || '').toUpperCase();
+      const rowData = eventType === 'DELETE' ? payload?.old : payload?.new || payload?.old;
+      if (!rowData || !rowData.id) return;
+
+      const rowId = String(rowData.id);
+      const currentLogs = StorageService.getStockWithdrawals();
+      let nextLogs: any[];
+
+      if (eventType === 'DELETE') {
+        nextLogs = currentLogs.filter((l) => l.id !== rowId);
+      } else {
+        const mapped = SupabaseService.mapRowToStockWithdrawalLog(rowData);
+        nextLogs = mergeStockWithdrawalLogs(currentLogs, [mapped], getDeletedWorkspaceIds(), 500);
+      }
+
+      this.notifyEntityListeners('stock_withdrawals', nextLogs, {
+        action: eventType === 'DELETE' ? 'delete_stock_withdrawal' : 'add_stock_withdrawal',
+        targetId: rowId,
+      });
+    } catch (e) {
+      console.warn('Erro ao processar alteração postgres_changes (stock_withdrawal_records):', e);
     }
   }
 
@@ -1187,6 +1237,30 @@ class RealtimeServiceImpl {
           } else {
             resolvedData = mergeActivityLists([], data, deletedWsIds, 500);
           }
+        } catch {}
+      }
+    } else if (
+      storageKey &&
+      typeof window !== 'undefined' &&
+      Array.isArray(data) &&
+      entity === 'stock_withdrawals'
+    ) {
+      const deletedWsIds = getDeletedWorkspaceIds();
+      if (isDestructiveAction) {
+        const deletedWsSet = new Set(deletedWsIds);
+        resolvedData = data
+          .filter((item: any) => item?.id && (!item.workspaceId || !deletedWsSet.has(item.workspaceId)))
+          .slice(0, 500);
+      } else {
+        try {
+          const existingRaw = localStorage.getItem(storageKey);
+          const existingArr = existingRaw ? JSON.parse(existingRaw) : [];
+          resolvedData = mergeStockWithdrawalLogs(
+            Array.isArray(existingArr) ? existingArr : [],
+            data,
+            deletedWsIds,
+            500
+          );
         } catch {}
       }
     }

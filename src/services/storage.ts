@@ -22,6 +22,7 @@ import {
   DEFAULT_SUBSCRIPTION_PLANS,
   normalizePlan,
   ChecklistPatch,
+  StockWithdrawalLog,
 } from '../types/index.ts';
 import { SupabaseService } from './supabaseService.ts';
 import { RealtimeService, SyncEntity } from './realtimeService.ts';
@@ -41,6 +42,7 @@ import {
   clearWorkspaceDeleted,
   mergeProjectColumns,
   mergeActivityLists,
+  mergeStockWithdrawalLogs,
   diffObjectFields,
   applyChecklistPatch,
   getTaskFieldLabel,
@@ -63,6 +65,7 @@ const STORAGE_KEYS = {
   CLIENTS: 'operatask_clean_v1_clients',
   SUPPORT_MODE: 'operatask_clean_v1_support_mode',
   SUBSCRIPTION_PLANS: 'operatask_clean_v1_subscription_plans',
+  STOCK_WITHDRAWALS: 'operatask_clean_v1_stock_withdrawals',
   LAST_RESET_AT: 'operatask_clean_v1_last_reset_at',
 };
 
@@ -555,6 +558,7 @@ function handleSaveMutation(
     [STORAGE_KEYS.ACTIVITIES]: 'activities',
     [STORAGE_KEYS.NOTIFICATIONS]: 'notifications',
     [STORAGE_KEYS.CLIENTS]: 'clients',
+    [STORAGE_KEYS.STOCK_WITHDRAWALS]: 'stock_withdrawals',
   };
   const entity = keyToEntityMap[entityKey];
   if (entity && !options?.skipBroadcast) {
@@ -868,6 +872,7 @@ export const StorageService = {
           activities: this.getActivities(),
           notifications: this.getNotifications(),
           fichas_tecnicas: this.getFichasTecnicas(),
+          stock_withdrawals: this.getStockWithdrawals(),
           deletedTaskIds: getDeletedTaskIds(),
           deletedProjectIds: getDeletedProjectIds(),
           deletedWorkspaceIds: getDeletedWorkspaceIds(),
@@ -1027,6 +1032,19 @@ export const StorageService = {
           }
           if (Array.isArray(data.fichas_tecnicas) && data.fichas_tecnicas.length > 0) {
             localStorage.setItem(STORAGE_KEYS.FICHAS_TECNICAS, JSON.stringify(data.fichas_tecnicas));
+          }
+          if (Array.isArray(data.stock_withdrawals) && data.stock_withdrawals.length > 0) {
+            const currentLogs = this.getStockWithdrawals().filter((cl) => {
+              const ts = Date.parse(cl?.createdAt || '');
+              return !(effectiveResetMs > 0 && !Number.isNaN(ts) && ts < effectiveResetMs);
+            });
+            const incomingLogs = data.stock_withdrawals.filter((rl: StockWithdrawalLog) => {
+              const ts = Date.parse(rl?.createdAt || '');
+              return !(effectiveResetMs > 0 && !Number.isNaN(ts) && ts < effectiveResetMs);
+            });
+            const mergedLogs = mergeStockWithdrawalLogs(currentLogs, incomingLogs, deletedWsIds, 500);
+            localStorage.setItem(STORAGE_KEYS.STOCK_WITHDRAWALS, JSON.stringify(mergedLogs));
+            writeIndexedDB(STORAGE_KEYS.STOCK_WITHDRAWALS, mergedLogs).catch(() => {});
           }
           if (Array.isArray(data.clients) && data.clients.length > 0) {
             const currentClients = this.getClients().filter((cc) => !isPreResetZombieRecord(cc, effectiveResetMs));
@@ -3266,6 +3284,7 @@ export const StorageService = {
             activities: [],
             notifications: [],
             fichas_tecnicas: [],
+            stock_withdrawals: [],
             clients: resetClients,
           }),
         });
@@ -3273,6 +3292,9 @@ export const StorageService = {
         console.warn('[OperaTask] Erro ao executar reset no servidor central:', err);
       }
     }
+
+    localStorage.setItem(STORAGE_KEYS.STOCK_WITHDRAWALS, JSON.stringify([]));
+    writeIndexedDB(STORAGE_KEYS.STOCK_WITHDRAWALS, []).catch(() => {});
 
     // 8. Broadcast via WebSocket e eventos locais para todas as abas
     RealtimeService.broadcast('users', masterOnlyUsers, { action: 'reset_test_data', lastResetAt: resetAt });
@@ -3282,6 +3304,7 @@ export const StorageService = {
     RealtimeService.broadcast('tasks', [], { action: 'reset_test_data', lastResetAt: resetAt });
     RealtimeService.broadcast('activities', [], { action: 'reset_test_data', lastResetAt: resetAt });
     RealtimeService.broadcast('fichas_tecnicas', [], { action: 'reset_test_data', lastResetAt: resetAt });
+    RealtimeService.broadcast('stock_withdrawals', [], { action: 'reset_test_data', lastResetAt: resetAt });
 
     emitSaveStatus({
       state: typeof navigator !== 'undefined' && navigator.onLine ? 'saved' : 'offline',
@@ -3911,6 +3934,79 @@ export const StorageService = {
       timestamp: new Date().toISOString(),
     };
     this.saveActivities([newAct, ...list.slice(0, 499)], true);
+  },
+
+  // ============================================================================
+  // REGISTROS DE RETIRADA DE ESTOQUE (Quadro "Registros" na aba Estoque)
+  // ============================================================================
+  getStockWithdrawals(): StockWithdrawalLog[] {
+    try {
+      const data = localStorage.getItem(STORAGE_KEYS.STOCK_WITHDRAWALS);
+      if (!data) return [];
+      const parsed = JSON.parse(data);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  },
+
+  saveStockWithdrawals(
+    records: StockWithdrawalLog[],
+    immediate = true,
+    options?: SaveMutationOptions
+  ): void {
+    const merged = mergeStockWithdrawalLogs([], records, getDeletedWorkspaceIds(), 500);
+    localStorage.setItem(STORAGE_KEYS.STOCK_WITHDRAWALS, JSON.stringify(merged));
+    handleSaveMutation(STORAGE_KEYS.STOCK_WITHDRAWALS, merged, immediate, options);
+  },
+
+  async addStockWithdrawalRecordAsync(
+    record: StockWithdrawalLog
+  ): Promise<{ success: boolean; records: StockWithdrawalLog[] }> {
+    const current = this.getStockWithdrawals();
+    const merged = mergeStockWithdrawalLogs(current, [record], getDeletedWorkspaceIds(), 500);
+
+    // 1. Persiste imediatamente no armazenamento local e transmite em tempo real (Broadcast + WS + /api/sync/state)
+    localStorage.setItem(STORAGE_KEYS.STOCK_WITHDRAWALS, JSON.stringify(merged));
+    writeIndexedDB(STORAGE_KEYS.STOCK_WITHDRAWALS, merged).catch(() => {});
+    handleSaveMutation(STORAGE_KEYS.STOCK_WITHDRAWALS, merged, true, {
+      action: 'add_stock_withdrawal',
+      targetId: record.id,
+      skipCloudPush: true,
+    });
+
+    // 2. Persiste diretamente no Supabase vinculado a workspace_id e board_id
+    if (SupabaseService.isConfigured()) {
+      try {
+        await SupabaseService.createStockWithdrawalRecord(record);
+      } catch (err) {
+        console.warn('[StorageService] Aviso ao gravar registro de retirada no Supabase:', err);
+      }
+    }
+
+    return { success: true, records: merged };
+  },
+
+  async fetchStockWithdrawalsCloud(
+    workspaceId?: string,
+    boardId?: string
+  ): Promise<{ success: boolean; records: StockWithdrawalLog[] }> {
+    if (!SupabaseService.isConfigured()) {
+      return { success: false, records: this.getStockWithdrawals() };
+    }
+    const res = await SupabaseService.fetchStockWithdrawalRecords(workspaceId, boardId);
+    if (res.success && Array.isArray(res.records)) {
+      const merged = mergeStockWithdrawalLogs(
+        this.getStockWithdrawals(),
+        res.records,
+        getDeletedWorkspaceIds(),
+        500
+      );
+      localStorage.setItem(STORAGE_KEYS.STOCK_WITHDRAWALS, JSON.stringify(merged));
+      writeIndexedDB(STORAGE_KEYS.STOCK_WITHDRAWALS, merged).catch(() => {});
+      return { success: true, records: merged };
+    }
+    return { success: false, records: this.getStockWithdrawals() };
   },
 
   getNotifications(): Notification[] {

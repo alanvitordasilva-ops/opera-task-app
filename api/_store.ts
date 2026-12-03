@@ -63,6 +63,7 @@ const globalStore = global as unknown as {
   __operatask_activities?: any[];
   __operatask_notifications?: any[];
   __operatask_fichas_tecnicas?: any[];
+  __operatask_stock_withdrawals?: any[];
   __operatask_clients?: any[];
   __operatask_deleted_task_ids?: string[];
   __operatask_deleted_project_ids?: string[];
@@ -101,6 +102,9 @@ if (!globalStore.__operatask_notifications) {
 }
 if (!globalStore.__operatask_fichas_tecnicas) {
   globalStore.__operatask_fichas_tecnicas = [];
+}
+if (!globalStore.__operatask_stock_withdrawals) {
+  globalStore.__operatask_stock_withdrawals = [];
 }
 if (!globalStore.__operatask_clients) {
   globalStore.__operatask_clients = [];
@@ -170,6 +174,12 @@ export function getServerStore() {
     },
     set fichas_tecnicas(val: any[]) {
       globalStore.__operatask_fichas_tecnicas = val;
+    },
+    get stock_withdrawals() {
+      return globalStore.__operatask_stock_withdrawals!;
+    },
+    set stock_withdrawals(val: any[]) {
+      globalStore.__operatask_stock_withdrawals = val;
     },
     get clients() {
       return globalStore.__operatask_clients!;

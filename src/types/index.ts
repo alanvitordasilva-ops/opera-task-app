@@ -527,6 +527,35 @@ export interface ProductionIngredientCalculation {
   unidade: UnidadeMedida;
 }
 
+export interface StockWithdrawalRecord {
+  id: string;
+  quantidade: number;
+  saldoAnterior: number;
+  saldoRestante: number;
+  userId?: string;
+  userName?: string;
+  createdAt: string;
+}
+
+export type StockWithdrawalType = 'partial' | 'full';
+
+export interface StockWithdrawalLog {
+  id: string;
+  workspaceId: string;
+  boardId: string;
+  taskId: string;
+  taskTitle: string;
+  itemName: string;
+  withdrawalType: StockWithdrawalType;
+  quantityWithdrawn: number;
+  quantityPrevious: number;
+  quantityRemaining: number;
+  unit: string;
+  userId?: string;
+  userName: string;
+  createdAt: string;
+}
+
 export interface ProductionRecord {
   id: string;
   taskId: string;
@@ -541,6 +570,8 @@ export interface ProductionRecord {
   producedByUserId?: string;
   producedByUserName?: string;
   createdAt: string;
+  quantidadeOriginalProduzida?: number;
+  retiradasEstoque?: StockWithdrawalRecord[];
 }
 
 export interface CardSpreadsheetColumn {

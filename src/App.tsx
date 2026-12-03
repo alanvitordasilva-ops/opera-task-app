@@ -15,6 +15,7 @@ import {
   ClientCompany,
   SupportModeState,
   ChecklistPatch,
+  StockWithdrawalLog,
 } from './types/index.ts';
 import { StorageService } from './services/storage.ts';
 import { SupabaseService } from './services/supabaseService.ts';
@@ -46,6 +47,10 @@ import {
   mergeActivityLists,
   diffObjectFields,
   applyChecklistPatch,
+  applyStockWithdrawal,
+  buildStockWithdrawalLog,
+  mergeStockWithdrawalLogs,
+  formatStockQty,
 } from './utils/helpers.ts';
 import { SplashScreen } from './components/SplashScreen.tsx';
 import { RegisterUserModal } from './components/RegisterUserModal.tsx';
@@ -89,6 +94,9 @@ export default function App() {
   const [tags, setTags] = useState<Tag[]>(() => StorageService.getTags());
   const [activities, setActivities] = useState<WorkspaceActivity[]>(() =>
     StorageService.getActivities()
+  );
+  const [stockWithdrawals, setStockWithdrawals] = useState<StockWithdrawalLog[]>(() =>
+    StorageService.getStockWithdrawals()
   );
   const [notifications, setNotifications] = useState<Notification[]>(() =>
     StorageService.getNotifications()
@@ -645,6 +653,13 @@ export default function App() {
           setTasks((prev) => mergeTaskLists(prev, res.tasks, getDeletedTaskIds()));
         }
       });
+      StorageService.fetchStockWithdrawalsCloud(wsId, activeBoardId || undefined).then((res) => {
+        if (res.success && Array.isArray(res.records)) {
+          setStockWithdrawals((prev) =>
+            mergeStockWithdrawalLogs(prev, res.records, getDeletedWorkspaceIds(), 500)
+          );
+        }
+      });
     }
 
     return () => {
@@ -963,6 +978,24 @@ export default function App() {
       // Listener ativo para manter o canal de fichas técnicas aquecido em todos os dispositivos
     });
 
+    // Sincronização em tempo real dos Registros de Retirada de Estoque (Quadro "Registros")
+    const unsubStockWithdrawals = RealtimeService.subscribe(
+      'stock_withdrawals',
+      (incomingLogs: StockWithdrawalLog[], meta) => {
+        if (Array.isArray(incomingLogs)) {
+          const action = String(meta?.action || '');
+          const isAuthoritativeReset = action.includes('reset') || action.includes('replace');
+          setStockWithdrawals((prev) => {
+            const next = isAuthoritativeReset
+              ? incomingLogs
+              : mergeStockWithdrawalLogs(prev, incomingLogs, getDeletedWorkspaceIds(), 500);
+            if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
+            return next;
+          });
+        }
+      }
+    );
+
     // Feedback visual discreto quando um conflito de edição simultânea é reconciliado pelo servidor
     const unsubConflict = RealtimeService.onConflict((conflictEvent) => {
       showToast({
@@ -981,6 +1014,7 @@ export default function App() {
       unsubActivities();
       unsubNotifications();
       unsubFichas();
+      unsubStockWithdrawals();
       unsubConflict();
     };
   }, []);
@@ -1315,6 +1349,23 @@ export default function App() {
     selectedTagId,
     searchQuery,
   ]);
+
+  // Registros de retirada de estoque do quadro/projeto ativo (Quadro "Registros" na aba Estoque)
+  const activeProjectStockWithdrawals = useMemo(() => {
+    return stockWithdrawals.filter((log) => {
+      if (!log || !log.id) return false;
+      if (log.workspaceId !== currentWorkspace.id) return false;
+      if (activeProject && log.boardId !== activeProject.id) return false;
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        const matchItem = log.itemName?.toLowerCase().includes(q);
+        const matchTitle = log.taskTitle?.toLowerCase().includes(q);
+        const matchUser = log.userName?.toLowerCase().includes(q);
+        if (!matchItem && !matchTitle && !matchUser) return false;
+      }
+      return true;
+    });
+  }, [stockWithdrawals, currentWorkspace.id, activeProject, searchQuery]);
 
   // Quadros e Cards filtrados para a aba Arquivados do projeto ativo
   const activeProjectArchivedColumns = useMemo(() => {
@@ -2511,43 +2562,90 @@ export default function App() {
     });
   };
 
-  const handleRemoveFromStock = (taskId: string) => {
+  const handleRemoveFromStock = (taskId: string, withdrawQuantity?: number) => {
     if (!canViewStock) return;
-    const targetTask = tasks.find((t) => t.id === taskId);
+    const targetTask =
+      tasksRef.current.find((t) => t.id === taskId) || tasks.find((t) => t.id === taskId);
     if (!targetTask) return;
 
-    const updatedAt = new Date().toISOString();
-    setTasks((prev) =>
-      prev.map((t) =>
-        t.id === taskId
-          ? {
-              ...t,
-              isInStock: false,
-              stockedAt: null,
-              stockedByUserId: undefined,
-              stockedByUserName: undefined,
-              updatedAt,
-            }
-          : t
-      )
+    const nowIso = new Date().toISOString();
+    const result = applyStockWithdrawal(targetTask, withdrawQuantity, currentUser, nowIso);
+    if (!result.valid) {
+      showToast({
+        type: 'error',
+        message: 'Informe uma quantidade válida dentro do saldo disponível em estoque.',
+      });
+      return;
+    }
+
+    // 1. PRIMEIRO: computa e grava o registro da movimentação no quadro "Registros" (local + Supabase + Realtime)
+    //    ANTES de atualizar ou eliminar o card, garantindo integridade do histórico em ambos os fluxos.
+    const withdrawalLog = buildStockWithdrawalLog(targetTask, result, currentUser, nowIso);
+    setStockWithdrawals((prev) =>
+      mergeStockWithdrawalLogs(prev, [withdrawalLog], getDeletedWorkspaceIds(), 500)
     );
+    StorageService.addStockWithdrawalRecordAsync(withdrawalLog);
 
-    StorageService.updateTaskAsync(taskId, {
-      isInStock: false,
-      stockedAt: null,
-      stockedByUserId: undefined,
-      stockedByUserName: undefined,
-      updatedAt,
-    });
+    if (!result.depleted) {
+      // 2A. RETIRADA PARCIAL: mantém o card na aba Estoque com saldo atualizado via UPDATE estritamente parcial
+      const updatedSnapshot: Task = {
+        ...targetTask,
+        ...result.partialUpdates,
+        updatedAt: nowIso,
+      };
 
-    recordActivity('retirou o card do estoque', targetTask.title, targetTask.projectId, targetTask.id, {
-      workspaceId: targetTask.workspaceId,
-    });
+      setTasks((prev) => prev.map((t) => (t.id === taskId ? updatedSnapshot : t)));
+      setTaskToEdit((prev) => (prev && prev.id === taskId ? updatedSnapshot : prev));
 
-    showToast({
-      type: 'success',
-      message: `Card "${targetTask.title}" retirado do Estoque e devolvido ao quadro.`,
-    });
+      StorageService.updateTaskAsync(taskId, result.partialUpdates, updatedSnapshot, {
+        expectedUpdatedAt: targetTask.updatedAt,
+        baseTask: targetTask,
+      });
+
+      const withdrawnLabel = `${formatStockQty(result.withdrawn)} ${result.unit}`;
+      const remainingLabel = `${formatStockQty(result.remaining)} ${result.unit}`;
+      recordActivity(
+        `retirou ${withdrawnLabel} do estoque (restam ${remainingLabel})`,
+        targetTask.title,
+        targetTask.projectId,
+        targetTask.id,
+        { workspaceId: targetTask.workspaceId }
+      );
+      showToast({
+        type: 'success',
+        message: `Retirada parcial de ${withdrawnLabel} registrada. Restam ${remainingLabel} em estoque.`,
+      });
+    } else {
+      // 2B. RETIRADA TOTAL (saldo zerado): direciona exatamente para o mesmo fluxo de exclusão de cards
+      setTasks((prev) => prev.filter((t) => t.id !== taskId));
+      setTaskToEdit((prev) => {
+        if (prev && prev.id === taskId) {
+          setIsTaskModalOpen(false);
+          return null;
+        }
+        return prev;
+      });
+
+      StorageService.deleteTaskAsync(taskId);
+
+      const hasQty = result.withdrawn > 0;
+      const withdrawnLabel = `${formatStockQty(result.withdrawn)} ${result.unit}`;
+      recordActivity(
+        hasQty
+          ? `realizou retirada completa (${withdrawnLabel}) do estoque e excluiu o card zerado`
+          : 'realizou retirada completa do estoque e excluiu o card',
+        targetTask.title,
+        targetTask.projectId,
+        undefined,
+        { workspaceId: targetTask.workspaceId }
+      );
+      showToast({
+        type: 'info',
+        message: hasQty
+          ? `Retirada completa (${withdrawnLabel}) gravada em Registros. Card "${targetTask.title}" removido do estoque.`
+          : `Retirada completa gravada em Registros. Card "${targetTask.title}" removido do estoque.`,
+      });
+    }
   };
 
   const handleRestoreTask = (taskId: string, targetColumnId?: string) => {
@@ -4234,6 +4332,7 @@ export default function App() {
                   <StockView
                     project={activeProject}
                     tasks={filteredStockTasks}
+                    stockWithdrawals={activeProjectStockWithdrawals}
                     workspaceMembers={workspaceMembers}
                     currentUserRole={currentUserRole}
                     isMaster={isMaster}
@@ -4373,6 +4472,7 @@ export default function App() {
             },
           });
         }}
+        onRemoveFromStock={handleRemoveFromStock}
       />
 
       <ProjectModal

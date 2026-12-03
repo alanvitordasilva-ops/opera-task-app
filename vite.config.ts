@@ -54,6 +54,7 @@ const INITIAL_SERVER_DATA = {
   activities: [],
   notifications: [],
   fichas_tecnicas: [],
+  stock_withdrawals: [],
   clients: [],
   lastResetAt: null as string | null,
 };
@@ -331,6 +332,32 @@ function operataskRealtimePlugin() {
                     })
                     .slice(0, 500);
                 }
+              } else if (data.entity === 'stock_withdrawals' && Array.isArray(data.payload)) {
+                const deletedWsSet = new Set<string>(sharedCache.deletedWorkspaceIds || []);
+                if (isResetOrDelete) {
+                  sharedCache.stock_withdrawals = data.payload
+                    .filter((item: any) => item?.id && (!item.workspaceId || !deletedWsSet.has(item.workspaceId)))
+                    .slice(0, 500);
+                } else {
+                  const logMap = new Map<string, any>();
+                  (sharedCache.stock_withdrawals || []).forEach((item: any) => {
+                    if (item?.id && (!item.workspaceId || !deletedWsSet.has(item.workspaceId))) {
+                      logMap.set(item.id, item);
+                    }
+                  });
+                  data.payload.forEach((item: any) => {
+                    if (!item?.id || (item.workspaceId && deletedWsSet.has(item.workspaceId))) return;
+                    const prev = logMap.get(item.id);
+                    logMap.set(item.id, prev ? { ...prev, ...item } : item);
+                  });
+                  sharedCache.stock_withdrawals = Array.from(logMap.values())
+                    .sort((a: any, b: any) => {
+                      const ta = Date.parse(a?.createdAt || '') || 0;
+                      const tb = Date.parse(b?.createdAt || '') || 0;
+                      return tb - ta;
+                    })
+                    .slice(0, 500);
+                }
               } else {
                 sharedCache[data.entity] = data.payload;
               }
@@ -403,6 +430,7 @@ function operataskRealtimePlugin() {
                 activities: sharedCache.activities || [],
                 notifications: sharedCache.notifications || [],
                 fichas_tecnicas: sharedCache.fichas_tecnicas || [],
+                stock_withdrawals: sharedCache.stock_withdrawals || [],
                 clients: sharedCache.clients || [],
                 deletedTaskIds: sharedCache.deletedTaskIds || [],
                 deletedProjectIds: sharedCache.deletedProjectIds || [],
@@ -424,6 +452,7 @@ function operataskRealtimePlugin() {
                 sharedCache.activities = Array.isArray(body.activities) ? body.activities : [];
                 sharedCache.notifications = Array.isArray(body.notifications) ? body.notifications : [];
                 sharedCache.fichas_tecnicas = Array.isArray(body.fichas_tecnicas) ? body.fichas_tecnicas : [];
+                sharedCache.stock_withdrawals = Array.isArray(body.stock_withdrawals) ? body.stock_withdrawals : [];
                 sharedCache.clients = Array.isArray(body.clients) ? body.clients : [];
                 sharedCache.deletedTaskIds = [];
                 sharedCache.deletedProjectIds = [];
@@ -857,6 +886,36 @@ function operataskRealtimePlugin() {
                 );
               }
               if (Array.isArray(body.fichas_tecnicas)) sharedCache.fichas_tecnicas = body.fichas_tecnicas;
+              if (Array.isArray(body.stock_withdrawals)) {
+                if (body.replaceAll) {
+                  sharedCache.stock_withdrawals = body.stock_withdrawals
+                    .filter((item: any) => item?.id && (!item.workspaceId || !deletedWsSet.has(item.workspaceId)))
+                    .slice(0, 500);
+                } else {
+                  const logMap = new Map<string, any>();
+                  (sharedCache.stock_withdrawals || []).forEach((item: any) => {
+                    if (item?.id && (!item.workspaceId || !deletedWsSet.has(item.workspaceId))) {
+                      logMap.set(item.id, item);
+                    }
+                  });
+                  body.stock_withdrawals.forEach((item: any) => {
+                    if (!item?.id || (item.workspaceId && deletedWsSet.has(item.workspaceId))) return;
+                    const prev = logMap.get(item.id);
+                    logMap.set(item.id, prev ? { ...prev, ...item } : item);
+                  });
+                  sharedCache.stock_withdrawals = Array.from(logMap.values())
+                    .sort((a: any, b: any) => {
+                      const ta = Date.parse(a?.createdAt || '') || 0;
+                      const tb = Date.parse(b?.createdAt || '') || 0;
+                      return tb - ta;
+                    })
+                    .slice(0, 500);
+                }
+              } else if (incomingDeletedWsIds.length > 0) {
+                sharedCache.stock_withdrawals = (sharedCache.stock_withdrawals || []).filter(
+                  (item: any) => item?.id && (!item.workspaceId || !deletedWsSet.has(item.workspaceId))
+                );
+              }
               if (Array.isArray(body.notifications)) sharedCache.notifications = body.notifications;
               if (Array.isArray(body.clients)) sharedCache.clients = body.clients;
 

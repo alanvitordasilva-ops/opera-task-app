@@ -19,6 +19,7 @@ import {
   PaymentStatus,
   ChecklistItem,
   ChecklistPatch,
+  StockWithdrawalLog,
 } from '../types/index.ts';
 import { applyChecklistPatch, reconcileTaskUpdateWithServer } from '../utils/helpers.ts';
 
@@ -2112,6 +2113,187 @@ export class SupabaseService {
   }
 
   // ==========================================================================
+  // REGISTROS DE RETIRADA DE ESTOQUE (stock_withdrawal_records)
+  // ==========================================================================
+  static mapRowToStockWithdrawalLog(row: any): StockWithdrawalLog {
+    const rawType = String(row.withdrawal_type || row.withdrawalType || 'partial').toLowerCase();
+    return {
+      id: String(row.id),
+      workspaceId: String(row.workspace_id || row.workspaceId || ''),
+      boardId: String(row.board_id || row.boardId || row.project_id || ''),
+      taskId: String(row.task_id || row.taskId || row.card_id || ''),
+      taskTitle: String(row.task_title || row.taskTitle || row.name || 'Item em estoque'),
+      itemName: String(row.item_name || row.itemName || row.task_title || row.name || 'Item em estoque'),
+      withdrawalType: rawType === 'full' ? 'full' : 'partial',
+      quantityWithdrawn: Number(row.quantity_withdrawn ?? row.quantityWithdrawn ?? 0) || 0,
+      quantityPrevious: Number(row.quantity_previous ?? row.quantityPrevious ?? 0) || 0,
+      quantityRemaining: Number(row.quantity_remaining ?? row.quantityRemaining ?? 0) || 0,
+      unit: String(row.unit || row.unidade_medida || 'Lotes / Receitas'),
+      userId: row.user_id || row.userId || undefined,
+      userName: String(row.user_name || row.userName || 'Usuário'),
+      createdAt: String(row.created_at || row.createdAt || new Date().toISOString()),
+    };
+  }
+
+  static mapStockWithdrawalLogToRow(record: StockWithdrawalLog): Record<string, any> {
+    return {
+      id: record.id,
+      workspace_id: record.workspaceId,
+      board_id: record.boardId,
+      task_id: record.taskId,
+      task_title: record.taskTitle,
+      item_name: record.itemName,
+      withdrawal_type: record.withdrawalType,
+      quantity_withdrawn: record.quantityWithdrawn,
+      quantity_previous: record.quantityPrevious,
+      quantity_remaining: record.quantityRemaining,
+      unit: record.unit || 'Lotes / Receitas',
+      user_id: record.userId || null,
+      user_name: record.userName || 'Usuário',
+      created_at: record.createdAt || new Date().toISOString(),
+    };
+  }
+
+  private static isMissingTableError(error: any): boolean {
+    const code = String(error?.code || '');
+    const msg = String(error?.message || '').toLowerCase();
+    return (
+      code === '42P01' ||
+      code === 'PGRST205' ||
+      msg.includes('does not exist') ||
+      msg.includes('could not find the table') ||
+      msg.includes('schema cache')
+    );
+  }
+
+  static async fetchStockWithdrawalRecords(
+    workspaceId?: string,
+    boardId?: string
+  ): Promise<{ success: boolean; records: StockWithdrawalLog[]; error?: string }> {
+    const client = this.getClient();
+    if (!client) {
+      return { success: false, records: [], error: 'Supabase não está configurado.' };
+    }
+
+    try {
+      let query = client
+        .from('stock_withdrawal_records')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(500);
+      if (workspaceId) query = query.eq('workspace_id', workspaceId);
+      if (boardId && boardId !== 'all') query = query.eq('board_id', boardId);
+
+      const { data, error } = await query;
+      if (!error && Array.isArray(data)) {
+        return {
+          success: true,
+          records: data.map((r) => this.mapRowToStockWithdrawalLog(r)),
+        };
+      }
+
+      // Fallback automático para projetos Supabase que ainda não executaram a nova tabela
+      if (error && this.isMissingTableError(error)) {
+        let fbQuery = client
+          .from('fichas_tecnicas')
+          .select('*')
+          .eq('codigo', 'STOCK_WITHDRAWAL_LOG')
+          .order('created_at', { ascending: false })
+          .limit(500);
+        if (workspaceId) fbQuery = fbQuery.eq('workspace_id', workspaceId);
+        if (boardId && boardId !== 'all') fbQuery = fbQuery.eq('project_id', boardId);
+
+        const fbRes = await fbQuery;
+        if (!fbRes.error && Array.isArray(fbRes.data)) {
+          const parsed: StockWithdrawalLog[] = [];
+          fbRes.data.forEach((row: any) => {
+            const meta =
+              Array.isArray(row.historico_revisoes) && row.historico_revisoes[0]
+                ? row.historico_revisoes[0]
+                : row.historico_revisoes && typeof row.historico_revisoes === 'object'
+                ? row.historico_revisoes
+                : null;
+            if (meta && meta.id) {
+              parsed.push(this.mapRowToStockWithdrawalLog(meta));
+            } else {
+              parsed.push(
+                this.mapRowToStockWithdrawalLog({
+                  id: row.id,
+                  workspace_id: row.workspace_id,
+                  board_id: row.project_id,
+                  task_id: row.card_id,
+                  task_title: row.name,
+                  item_name: row.name,
+                  unit: row.unidade_medida,
+                  created_at: row.created_at,
+                })
+              );
+            }
+          });
+          return { success: true, records: parsed };
+        }
+      }
+
+      return { success: false, records: [], error: error?.message };
+    } catch (err: any) {
+      return { success: false, records: [], error: err?.message };
+    }
+  }
+
+  static async createStockWithdrawalRecord(
+    record: StockWithdrawalLog
+  ): Promise<{ success: boolean; record?: StockWithdrawalLog; error?: string }> {
+    const client = this.getClient();
+    if (!client) {
+      return { success: false, error: 'Supabase não está configurado.' };
+    }
+
+    try {
+      const row = this.mapStockWithdrawalLogToRow(record);
+      const { data, error } = await client
+        .from('stock_withdrawal_records')
+        .upsert(row, { onConflict: 'id' })
+        .select('*')
+        .maybeSingle();
+
+      if (!error) {
+        return {
+          success: true,
+          record: data ? this.mapRowToStockWithdrawalLog(data) : record,
+        };
+      }
+
+      // Fallback transparente em public.fichas_tecnicas caso a tabela ainda não tenha sido criada no Supabase
+      if (this.isMissingTableError(error)) {
+        const fbRow = {
+          id: record.id,
+          name: record.itemName || record.taskTitle,
+          workspace_id: record.workspaceId,
+          project_id: record.boardId,
+          card_id: record.taskId,
+          codigo: 'STOCK_WITHDRAWAL_LOG',
+          descricao: `${record.withdrawalType === 'full' ? 'Completa' : 'Parcial'} · Retirado: ${record.quantityWithdrawn} · Restante: ${record.quantityRemaining}`,
+          unidade_medida: record.unit || 'Lotes / Receitas',
+          historico_revisoes: [record],
+          created_at: record.createdAt,
+          updated_at: record.createdAt,
+        };
+        const fbRes = await client
+          .from('fichas_tecnicas')
+          .upsert(fbRow, { onConflict: 'id' });
+        if (!fbRes.error) {
+          return { success: true, record };
+        }
+        return { success: false, error: fbRes.error.message };
+      }
+
+      return { success: false, error: error.message };
+    } catch (err: any) {
+      return { success: false, error: err?.message };
+    }
+  }
+
+  // ==========================================================================
   // Planos de Assinatura (Subscription Plans) CRUD
   // ==========================================================================
   static async fetchSubscriptionPlans(): Promise<{ success: boolean; plans: SubscriptionPlan[]; error?: string }> {
@@ -2842,6 +3024,26 @@ CREATE TABLE IF NOT EXISTS public.tags (
   color TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS public.stock_withdrawal_records (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  board_id TEXT NOT NULL,
+  task_id TEXT,
+  task_title TEXT NOT NULL,
+  item_name TEXT NOT NULL,
+  withdrawal_type TEXT NOT NULL CHECK (withdrawal_type IN ('partial', 'full')),
+  quantity_withdrawn NUMERIC NOT NULL DEFAULT 0,
+  quantity_previous NUMERIC NOT NULL DEFAULT 0,
+  quantity_remaining NUMERIC NOT NULL DEFAULT 0,
+  unit TEXT DEFAULT 'Lotes / Receitas',
+  user_id TEXT,
+  user_name TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_stock_withdrawals_ws_board
+  ON public.stock_withdrawal_records(workspace_id, board_id, created_at DESC);
+
 -- 7. Gatilho (Trigger) para Criação Automática de Perfil após cadastro em auth.users
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS trigger AS $$
@@ -2914,6 +3116,10 @@ BEGIN
 
   DROP POLICY IF EXISTS "Tags all policy" ON public.tags;
   CREATE POLICY "Tags all policy" ON public.tags FOR ALL USING (true) WITH CHECK (true);
+
+  ALTER TABLE public.stock_withdrawal_records ENABLE ROW LEVEL SECURITY;
+  DROP POLICY IF EXISTS "Stock withdrawal records all policy" ON public.stock_withdrawal_records;
+  CREATE POLICY "Stock withdrawal records all policy" ON public.stock_withdrawal_records FOR ALL USING (true) WITH CHECK (true);
 END $$;
 
 -- 9. Função RPC atômica para edição concorrente de itens de checklist por ID
@@ -3020,6 +3226,11 @@ END $$;
 DO $$
 BEGIN
   ALTER PUBLICATION supabase_realtime ADD TABLE public.profiles;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.stock_withdrawal_records;
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 

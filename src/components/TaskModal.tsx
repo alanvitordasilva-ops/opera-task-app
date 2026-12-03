@@ -72,6 +72,8 @@ import {
   applyChecklistPatch,
   mergeChecklistsById,
   getTaskFieldLabel,
+  applyStockWithdrawal,
+  formatStockQty,
 } from '../utils/helpers.ts';
 import { MediaUploader } from './MediaUploader.tsx';
 import { MediaItemCard } from './MediaItemCard.tsx';
@@ -82,6 +84,7 @@ import { ConfirmDeleteModal } from './ConfirmDeleteModal.tsx';
 import { ColorPicker } from './ColorPicker.tsx';
 import { FichaTecnicaModal } from './FichaTecnicaModal.tsx';
 import { ProductionModal } from './ProductionModal.tsx';
+import { StockWithdrawModal } from './StockWithdrawModal.tsx';
 import { CardSpreadsheetSection } from './CardSpreadsheetSection.tsx';
 import { hasSpreadsheetContent } from '../utils/spreadsheetPdf.ts';
 
@@ -106,6 +109,7 @@ interface TaskModalProps {
   onCreateTag: (newTag: Tag) => void;
   onAddComment?: (taskId: string, commentText: string, mentionedUserIds: string[]) => void;
   onCardSentToStock?: (taskTitle: string, projectId: string) => void;
+  onRemoveFromStock?: (taskId: string, withdrawQuantity?: number) => void;
 }
 
 export const TaskModal: React.FC<TaskModalProps> = ({
@@ -129,6 +133,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   onCreateTag,
   onAddComment,
   onCardSentToStock,
+  onRemoveFromStock,
 }) => {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -202,6 +207,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [stockedAt, setStockedAt] = useState<string | null | undefined>(taskToEdit?.stockedAt);
   const [stockedByUserId, setStockedByUserId] = useState<string | undefined>(taskToEdit?.stockedByUserId);
   const [stockedByUserName, setStockedByUserName] = useState<string | undefined>(taskToEdit?.stockedByUserName);
+  const [isStockWithdrawModalOpen, setIsStockWithdrawModalOpen] = useState<boolean>(false);
 
   // Permissões de Ficha Técnica, Produção e Estoque
   const isMaster = isUserMaster(currentUser);
@@ -861,29 +867,62 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
   const handleRemoveFromStockInModal = () => {
     if (!canStock || !isInStock) return;
-    const nowIso = new Date().toISOString();
-    setIsInStock(false);
-    setStockedAt(null);
-    setStockedByUserId(undefined);
-    setStockedByUserName(undefined);
+    setIsStockWithdrawModalOpen(true);
+  };
 
-    setProductionSuccessAlert('Card retirado do Estoque e devolvido ao quadro!');
+  const handleConfirmStockWithdrawInModal = (taskId: string, withdrawQuantity?: number) => {
+    if (!canStock || !isInStock || !taskToEdit) return;
+    const nowIso = new Date().toISOString();
+    const liveTaskSnapshot: Task = {
+      ...taskToEdit,
+      title: title || taskToEdit.title,
+      fichaTecnica,
+      productionRecords,
+      isInStock,
+      stockedAt,
+      stockedByUserId,
+      stockedByUserName,
+    };
+    const result = applyStockWithdrawal(liveTaskSnapshot, withdrawQuantity, currentUser, nowIso);
+    if (!result.valid) return;
+
+    if (result.depleted) {
+      if (onRemoveFromStock) {
+        onRemoveFromStock(taskId, withdrawQuantity);
+      } else {
+        onDeleteTask?.(taskId);
+      }
+      onClose();
+      return;
+    }
+
+    if (result.updatedRecords) {
+      setProductionRecords(result.updatedRecords);
+    }
+
+    setProductionSuccessAlert(
+      `Retirada parcial de ${formatStockQty(result.withdrawn)} ${result.unit} registrada! Restam ${formatStockQty(result.remaining)} em estoque.`
+    );
+
     setTimeout(() => {
       setProductionSuccessAlert(null);
-    }, 4000);
+    }, 4500);
 
-    if (taskToEdit) {
-      const unstockPatch: Partial<Task> & { id: string } = {
-        id: taskToEdit.id,
-        isInStock: false,
-        stockedAt: null,
-        stockedByUserId: undefined,
-        stockedByUserName: undefined,
+    if (baseTaskRef.current) {
+      baseTaskRef.current = {
+        ...baseTaskRef.current,
+        ...result.partialUpdates,
+        updatedAt: nowIso,
       };
-      if (baseTaskRef.current) {
-        baseTaskRef.current = { ...baseTaskRef.current, ...unstockPatch, updatedAt: nowIso };
-      }
-      onSaveTask(unstockPatch);
+    }
+
+    if (onRemoveFromStock) {
+      onRemoveFromStock(taskId, withdrawQuantity);
+    } else {
+      onSaveTask({
+        id: taskToEdit.id,
+        ...result.partialUpdates,
+      });
     }
   };
 
@@ -2602,6 +2641,24 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         canAccessStock={canStock}
         isInStock={isInStock}
         onSendToStock={() => handleSendToStock(false)}
+      />
+
+      {/* Modal de Retirada Parcial / Total de Estoque */}
+      <StockWithdrawModal
+        isOpen={isStockWithdrawModalOpen && Boolean(taskToEdit)}
+        task={
+          taskToEdit
+            ? {
+                ...taskToEdit,
+                title: title || taskToEdit.title,
+                fichaTecnica,
+                productionRecords,
+                isInStock,
+              }
+            : null
+        }
+        onClose={() => setIsStockWithdrawModalOpen(false)}
+        onConfirmWithdraw={handleConfirmStockWithdrawInModal}
       />
 
       {/* Modal de Confirmação Padronizado */}

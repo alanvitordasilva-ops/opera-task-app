@@ -27,6 +27,7 @@ export default async function handler(req: any, res: any) {
       store.activities = Array.isArray(body.activities) ? body.activities : [];
       store.notifications = Array.isArray(body.notifications) ? body.notifications : [];
       store.fichas_tecnicas = Array.isArray(body.fichas_tecnicas) ? body.fichas_tecnicas : [];
+      store.stock_withdrawals = Array.isArray(body.stock_withdrawals) ? body.stock_withdrawals : [];
       store.clients = Array.isArray(body.clients) ? body.clients : [];
       store.deletedTaskIds = [];
       store.deletedProjectIds = [];
@@ -348,6 +349,36 @@ export default async function handler(req: any, res: any) {
     }
     if (Array.isArray(body.notifications)) store.notifications = body.notifications;
     if (Array.isArray(body.fichas_tecnicas)) store.fichas_tecnicas = body.fichas_tecnicas;
+    if (Array.isArray(body.stock_withdrawals)) {
+      if (body.replaceAll) {
+        store.stock_withdrawals = body.stock_withdrawals
+          .filter((item: any) => item?.id && (!item.workspaceId || !deletedWsSet.has(item.workspaceId)))
+          .slice(0, 500);
+      } else {
+        const logMap = new Map<string, any>();
+        (store.stock_withdrawals || []).forEach((item: any) => {
+          if (item?.id && (!item.workspaceId || !deletedWsSet.has(item.workspaceId))) {
+            logMap.set(item.id, item);
+          }
+        });
+        body.stock_withdrawals.forEach((item: any) => {
+          if (!item?.id || (item.workspaceId && deletedWsSet.has(item.workspaceId))) return;
+          const prev = logMap.get(item.id);
+          logMap.set(item.id, prev ? { ...prev, ...item } : item);
+        });
+        store.stock_withdrawals = Array.from(logMap.values())
+          .sort((a: any, b: any) => {
+            const ta = Date.parse(a?.createdAt || '') || 0;
+            const tb = Date.parse(b?.createdAt || '') || 0;
+            return tb - ta;
+          })
+          .slice(0, 500);
+      }
+    } else if (deletedWsSet.size > 0) {
+      store.stock_withdrawals = (store.stock_withdrawals || []).filter(
+        (item: any) => item?.id && (!item.workspaceId || !deletedWsSet.has(item.workspaceId))
+      );
+    }
     if (Array.isArray(body.clients)) store.clients = body.clients;
 
     const version = store.bumpVersion();
@@ -378,6 +409,7 @@ export default async function handler(req: any, res: any) {
       activities: store.activities,
       notifications: store.notifications,
       fichas_tecnicas: store.fichas_tecnicas,
+      stock_withdrawals: store.stock_withdrawals,
       clients: store.clients,
       deletedTaskIds: store.deletedTaskIds,
       deletedProjectIds: store.deletedProjectIds,
@@ -393,6 +425,7 @@ export default async function handler(req: any, res: any) {
     activities: store.activities,
     notifications: store.notifications,
     fichas_tecnicas: store.fichas_tecnicas,
+    stock_withdrawals: store.stock_withdrawals,
     clients: store.clients,
     deletedTaskIds: store.deletedTaskIds,
     deletedProjectIds: store.deletedProjectIds,

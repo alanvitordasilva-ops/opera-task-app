@@ -712,6 +712,45 @@ ON CONFLICT (id) DO UPDATE SET
   is_active = EXCLUDED.is_active,
   order_index = EXCLUDED.order_index;
 
+-- ============================================================================
+-- REGISTROS DE RETIRADA DE ESTOQUE (Quadro "Registros" na aba Estoque)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.stock_withdrawal_records (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  board_id TEXT NOT NULL,
+  task_id TEXT,
+  task_title TEXT NOT NULL,
+  item_name TEXT NOT NULL,
+  withdrawal_type TEXT NOT NULL CHECK (withdrawal_type IN ('partial', 'full')),
+  quantity_withdrawn NUMERIC NOT NULL DEFAULT 0,
+  quantity_previous NUMERIC NOT NULL DEFAULT 0,
+  quantity_remaining NUMERIC NOT NULL DEFAULT 0,
+  unit TEXT DEFAULT 'Lotes / Receitas',
+  user_id TEXT,
+  user_name TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_stock_withdrawals_ws_board
+  ON public.stock_withdrawal_records(workspace_id, board_id, created_at DESC);
+
+ALTER TABLE public.stock_withdrawal_records ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+  DROP POLICY IF EXISTS "Stock withdrawal records all policy" ON public.stock_withdrawal_records;
+  CREATE POLICY "Stock withdrawal records all policy"
+    ON public.stock_withdrawal_records FOR ALL USING (true) WITH CHECK (true);
+END $$;
+
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.stock_withdrawal_records;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+
 
 
 
