@@ -14,6 +14,7 @@ import {
   ClipboardList,
   ArrowDownCircle,
   Clock,
+  Tag,
 } from 'lucide-react';
 import {
   PRIORITY_CONFIG,
@@ -24,12 +25,14 @@ import {
 } from '../utils/helpers.ts';
 import { UserAvatar } from './UserAvatar.tsx';
 import { StockWithdrawModal } from './StockWithdrawModal.tsx';
+import { StockLabelModal } from './StockLabelModal.tsx';
 
 interface StockViewProps {
   project: Project;
   tasks: Task[];
   stockWithdrawals?: StockWithdrawalLog[];
   workspaceMembers: User[];
+  currentUser?: User | null;
   currentUserRole: WorkspaceRole;
   isMaster?: boolean;
   onEditTask: (task: Task) => void;
@@ -43,6 +46,7 @@ export const StockView: React.FC<StockViewProps> = ({
   tasks,
   stockWithdrawals = [],
   workspaceMembers,
+  currentUser = null,
   currentUserRole,
   isMaster = false,
   onEditTask,
@@ -52,8 +56,10 @@ export const StockView: React.FC<StockViewProps> = ({
 }) => {
   const canArchive = canModifyCompletedTask(currentUserRole, isMaster);
   const [withdrawTaskId, setWithdrawTaskId] = useState<string | null>(null);
+  const [labelTaskId, setLabelTaskId] = useState<string | null>(null);
   const registrosBoardRef = useRef<HTMLDivElement | null>(null);
   const withdrawTask = withdrawTaskId ? tasks.find((t) => t.id === withdrawTaskId) || null : null;
+  const labelTask = labelTaskId ? tasks.find((t) => t.id === labelTaskId) || null : null;
 
   const sortedTasks = [...tasks].sort((a, b) => {
     const timeA = new Date(a.stockedAt || a.updatedAt || a.createdAt).getTime();
@@ -325,7 +331,7 @@ export const StockView: React.FC<StockViewProps> = ({
                           </div>
 
                           <div
-                            className="flex items-center gap-1.5 shrink-0"
+                            className="flex items-center gap-1.5 flex-wrap shrink-0"
                             onClick={(e) => e.stopPropagation()}
                           >
                             <button
@@ -336,6 +342,16 @@ export const StockView: React.FC<StockViewProps> = ({
                             >
                               <RotateCcw className="w-3 h-3" />
                               <span>Retirar do Estoque</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => setLabelTaskId(task.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/50 hover:bg-teal-100 dark:hover:bg-teal-900/60 border border-teal-200 dark:border-teal-800 transition-colors cursor-pointer touch-manipulation"
+                              title="Gerar e imprimir etiqueta térmica 60x60mm"
+                            >
+                              <Tag className="w-3 h-3" />
+                              <span>Etiqueta</span>
                             </button>
 
                             {canArchive && onArchiveTask && (
@@ -531,6 +547,14 @@ export const StockView: React.FC<StockViewProps> = ({
           onRemoveFromStock(taskId, qty);
           setWithdrawTaskId(null);
         }}
+      />
+
+      {/* Modal de Etiqueta Térmica 60x60mm */}
+      <StockLabelModal
+        isOpen={Boolean(labelTask)}
+        task={labelTask}
+        currentUser={currentUser}
+        onClose={() => setLabelTaskId(null)}
       />
     </div>
   );

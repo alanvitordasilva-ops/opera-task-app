@@ -4334,6 +4334,7 @@ export default function App() {
                     tasks={filteredStockTasks}
                     stockWithdrawals={activeProjectStockWithdrawals}
                     workspaceMembers={workspaceMembers}
+                    currentUser={currentUser}
                     currentUserRole={currentUserRole}
                     isMaster={isMaster}
                     onEditTask={(task) => {
