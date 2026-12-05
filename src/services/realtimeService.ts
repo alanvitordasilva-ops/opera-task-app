@@ -103,10 +103,14 @@ class RealtimeServiceImpl {
   private supabaseChannel: any = null;
   private supabaseChannelName: string | null = null;
   private isSupabaseSubscribed = false;
+  private hasSubscribedSupabaseOnce = false;
   private supabaseReconnectTimer: any = null;
   private activeWorkspaceId: string | null = null;
   private activeProjectId: string | null = null;
   private pendingWsBroadcasts: Map<SyncEntity, SyncMessage> = new Map();
+  private pendingSupabaseBroadcasts: SyncMessage[] = [];
+  private wsConsecutiveFailures = 0;
+  private lastHiddenAt = 0;
   private isInitialized = false;
   private lifecycleCleanups: Array<() => void> = [];
 
@@ -154,16 +158,16 @@ class RealtimeServiceImpl {
   }
 
   /**
-   * Define o workspace e quadro (board) ativos no momento para filtrar estritamente
-   * as subscrições Realtime (`workspace_id=eq.<id>` / `project_id=eq.<id>`),
-   * removendo obrigatoriamente o canal anterior via `supabase.removeChannel`.
+   * Define o workspace e quadro (board) ativos no momento.
+   * Mantém UM único canal Supabase Realtime por workspace (`operatask-ws-${wsId}`)
+   * para que todos os usuários (iOS, Android, Web e Desktop) no mesmo workspace
+   * recebam broadcasts instantâneos e eventos Postgres sem desconectar ao trocar de quadro.
    */
   public setActiveScope(workspaceId: string | null, projectId?: string | null) {
     const normWs = workspaceId && workspaceId.trim() ? workspaceId.trim() : null;
     const normProj = projectId && projectId !== 'all' && projectId.trim() ? projectId.trim() : null;
 
-    const scopeChanged =
-      this.activeWorkspaceId !== normWs || this.activeProjectId !== normProj;
+    const workspaceChanged = this.activeWorkspaceId !== normWs;
 
     this.activeWorkspaceId = normWs;
     this.activeProjectId = normProj;
@@ -175,7 +179,8 @@ class RealtimeServiceImpl {
 
     if (SupabaseService.isConfigured()) {
       const channelHealthy = this.isSupabaseChannelHealthy();
-      if (scopeChanged || !channelHealthy) {
+      const expectedName = `operatask-ws-${normWs}`;
+      if (workspaceChanged || !channelHealthy || this.supabaseChannelName !== expectedName) {
         this.setupSupabaseRealtime();
       }
     }
@@ -252,13 +257,30 @@ class RealtimeServiceImpl {
     // 7. Ouvintes de ciclo de vida (Web, PWA, iOS Safari, Android e Mobile WebView/AppState)
     const onFocus = () => this.resyncOnActive();
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        this.resyncOnActive();
+      if (document.visibilityState === 'hidden') {
+        this.lastHiddenAt = Date.now();
+        // Garante gravação imediata antes do iOS/Android suspender o processo em segundo plano
+        StorageService.flushPendingDebounce();
+      } else if (document.visibilityState === 'visible') {
+        const hiddenMs = this.lastHiddenAt ? Date.now() - this.lastHiddenAt : 0;
+        this.lastHiddenAt = 0;
+        // Se ficou em segundo plano >= 4s (comum no iOS Safari / Android), força reconexão de sockets zumbis
+        this.resyncOnActive(hiddenMs >= 4000);
       }
     };
-    const onPageShow = () => this.resyncOnActive();
+    const onPageHide = () => {
+      this.lastHiddenAt = Date.now();
+      StorageService.flushPendingDebounce();
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      const fromBfCache = Boolean(event?.persisted);
+      const hiddenMs = this.lastHiddenAt ? Date.now() - this.lastHiddenAt : 0;
+      this.lastHiddenAt = 0;
+      this.resyncOnActive(fromBfCache || hiddenMs >= 4000);
+    };
     const onOnline = () => {
       setServerApiAvailable(true);
+      this.wsConsecutiveFailures = 0;
       this.resyncOnActive(true);
     };
     const onOffline = () => {
@@ -268,6 +290,7 @@ class RealtimeServiceImpl {
 
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
     window.addEventListener('pageshow', onPageShow);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
@@ -276,6 +299,7 @@ class RealtimeServiceImpl {
     this.lifecycleCleanups.push(
       () => window.removeEventListener('focus', onFocus),
       () => document.removeEventListener('visibilitychange', onVisibilityChange),
+      () => window.removeEventListener('pagehide', onPageHide),
       () => window.removeEventListener('pageshow', onPageShow),
       () => window.removeEventListener('online', onOnline),
       () => window.removeEventListener('offline', onOffline),
@@ -289,6 +313,9 @@ class RealtimeServiceImpl {
         const handlePromise = capApp.addListener('appStateChange', (state: { isActive?: boolean }) => {
           if (state?.isActive) {
             this.resyncOnActive(true);
+          } else {
+            this.lastHiddenAt = Date.now();
+            StorageService.flushPendingDebounce();
           }
         });
         this.lifecycleCleanups.push(() => {
@@ -342,30 +369,51 @@ class RealtimeServiceImpl {
 
       this.pollTick += 1;
       const wsOpen = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+      const supaLive = this.isSupabaseChannelHealthy();
+      const supaConfigured = SupabaseService.isConfigured();
 
-      // Quando WebSocket não está aberto (ex: rede móvel instável, proxy ou serverless): verifica a cada 3s
-      // Quando WebSocket está aberto: faz reconciliação leve a cada 12s (4 ticks) usando ?since=<version>
-      if (!wsOpen) {
+      // Reenvia automaticamente quaisquer mutações que falharam em oscilações de rede mobile
+      if (StorageService.hasPendingSyncQueue()) {
+        StorageService.flushPendingSyncQueue().catch(() => {});
+      }
+
+      // Garante reconexão proativa se o canal Supabase caiu silenciosamente
+      if (supaConfigured && !supaLive && this.activeWorkspaceId && !this.supabaseReconnectTimer) {
+        this.setupSupabaseRealtime();
+      }
+
+      if (!wsOpen && !supaLive) {
+        // Sem nenhum transporte realtime ativo: reconcilia rapidamente (2.5s servidor, 5s Supabase)
         if (isServerApiAvailable()) {
           this.fetchServerState(false);
         }
-        // A cada 9s (3 ticks) sem WS, reconcilia também do Supabase se configurado
-        if (this.pollTick % 3 === 0 && SupabaseService.isConfigured()) {
+        if (this.pollTick % 2 === 0 && supaConfigured) {
           this.pullSupabaseEntities();
         }
-      } else if (this.pollTick % 4 === 0) {
-        if (isServerApiAvailable()) {
+      } else if (!wsOpen && supaLive) {
+        // Produção com Supabase Realtime ativo (ex: Vercel + iOS/Android): safety-net a cada 7.5s
+        if (this.pollTick % 2 === 0 && isServerApiAvailable()) {
           this.fetchServerState(false);
         }
+        if (this.pollTick % 3 === 0 && supaConfigured) {
+          this.pullSupabaseEntities();
+        }
+      } else {
+        // WS aberto: reconciliação leve ?since=<version> a cada 10s + convergência Supabase a cada 15s
+        if (this.pollTick % 4 === 0 && isServerApiAvailable()) {
+          this.fetchServerState(false);
+        }
+        if (this.pollTick % 6 === 0 && supaConfigured) {
+          this.pullSupabaseEntities();
+        }
       }
-    }, 3000);
+    }, 2500);
   }
 
   private async pullSupabaseEntities() {
     if (!SupabaseService.isConfigured()) return;
     try {
       const curWsId = this.activeWorkspaceId || StorageService.getCurrentWorkspace()?.id;
-      const curProjId = this.activeProjectId || undefined;
 
       const wsRes = await StorageService.fetchWorkspacesCloud();
       if (wsRes.success && Array.isArray(wsRes.workspaces) && wsRes.workspaces.length > 0) {
@@ -373,10 +421,11 @@ class RealtimeServiceImpl {
       }
 
       if (curWsId) {
+        // Busca TODOS os quadros, cards e registros do workspace ativo para evitar descompasso entre boards
         const [projRes, taskRes, stockLogRes] = await Promise.all([
           StorageService.fetchProjectsCloud(curWsId),
-          StorageService.fetchTasksCloud(curWsId, curProjId),
-          StorageService.fetchStockWithdrawalsCloud(curWsId, curProjId),
+          StorageService.fetchTasksCloud(curWsId),
+          StorageService.fetchStockWithdrawalsCloud(curWsId),
         ]);
         if (projRes.success && Array.isArray(projRes.projects)) {
           this.notifyEntityListeners('projects', projRes.projects, { action: 'cloud_resync' });
@@ -409,17 +458,23 @@ class RealtimeServiceImpl {
   public async resyncOnActive(force = false) {
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     const now = Date.now();
-    if (!force && (this.isResyncing || now - this.lastResyncAt < 1200)) return;
+    if (!force && (this.isResyncing || now - this.lastResyncAt < 1000)) return;
     this.isResyncing = true;
     this.lastResyncAt = now;
 
     try {
+      // 0. Envia primeiro quaisquer mutações pendentes acumuladas durante queda de sinal/offline
+      if (StorageService.hasPendingSyncQueue()) {
+        await StorageService.flushPendingSyncQueue().catch(() => {});
+      }
+
       // 1. Garante que WebSocket não ficou "zumbi" após suspensão em Android / iOS
       const wsStale =
+        force ||
         !this.ws ||
         this.ws.readyState === WebSocket.CLOSED ||
         this.ws.readyState === WebSocket.CLOSING ||
-        (this.ws.readyState === WebSocket.OPEN && this.lastPongAt > 0 && now - this.lastPongAt > 25000);
+        (this.ws.readyState === WebSocket.OPEN && this.lastPongAt > 0 && now - this.lastPongAt > 20000);
 
       if (wsStale) {
         this.forceReconnectWebSocket();
@@ -431,7 +486,7 @@ class RealtimeServiceImpl {
         }
       }
 
-      // 2. Verifica estado real do canal Supabase Realtime e reconecta se caiu em segundo plano
+      // 2. Verifica estado real do canal Supabase Realtime e força reconexão após retorno do background (iOS/Android)
       if (SupabaseService.isConfigured() && (!this.isSupabaseChannelHealthy() || force)) {
         this.setupSupabaseRealtime();
       }
@@ -445,6 +500,19 @@ class RealtimeServiceImpl {
       console.warn('Erro ao re-sincronizar no foco:', e);
     } finally {
       this.isResyncing = false;
+    }
+  }
+
+  private recomputeConnectionStatus() {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      this.setStatus('offline');
+      return;
+    }
+    const wsOpen = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+    if (wsOpen || this.isSupabaseSubscribed) {
+      this.setStatus('connected');
+    } else {
+      this.setStatus('reconnecting');
     }
   }
 
@@ -531,8 +599,9 @@ class RealtimeServiceImpl {
         const wasReconnect = this.hasConnectedWsOnce;
         this.hasConnectedWsOnce = true;
         this.reconnectAttempts = 0;
+        this.wsConsecutiveFailures = 0;
         this.lastPongAt = Date.now();
-        this.setStatus('connected');
+        this.recomputeConnectionStatus();
         this.startHeartbeat();
 
         // Envia atualizações pendentes acumuladas enquanto estava desconectado
@@ -575,8 +644,9 @@ class RealtimeServiceImpl {
       socket.onclose = () => {
         if (this.ws !== socket) return;
         this.ws = null;
+        this.wsConsecutiveFailures += 1;
         this.stopHeartbeat();
-        this.setStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting');
+        this.recomputeConnectionStatus();
         this.scheduleReconnect();
       };
 
@@ -587,7 +657,8 @@ class RealtimeServiceImpl {
         } catch {}
       };
     } catch {
-      this.setStatus('reconnecting');
+      this.wsConsecutiveFailures += 1;
+      this.recomputeConnectionStatus();
       this.scheduleReconnect();
     }
   }
@@ -623,7 +694,11 @@ class RealtimeServiceImpl {
 
   private scheduleReconnect() {
     if (this.reconnectTimer) return;
-    const delay = Math.min(1000 * Math.pow(1.5, this.reconnectAttempts), 12000);
+    // Em ambientes serverless sem /ws mas com Supabase Realtime ativo, reduz reconexões desnecessárias do /ws
+    const supaActive = this.isSupabaseSubscribed && SupabaseService.isConfigured();
+    const maxDelay = supaActive && this.wsConsecutiveFailures >= 3 ? 60000 : 12000;
+    const baseDelay = supaActive && this.wsConsecutiveFailures >= 3 ? 30000 : 1000 * Math.pow(1.5, this.reconnectAttempts);
+    const delay = Math.min(baseDelay, maxDelay);
     this.reconnectAttempts++;
 
     this.reconnectTimer = setTimeout(() => {
@@ -633,7 +708,7 @@ class RealtimeServiceImpl {
   }
 
   // ==========================================
-  // TIER 3: Supabase Realtime Filtrado por Workspace / Board (Android, iOS, Web e Desktop)
+  // TIER 3: Supabase Realtime Unificado por Workspace (Android, iOS, Web e Desktop)
   // ==========================================
   public setupSupabaseRealtime() {
     try {
@@ -644,16 +719,14 @@ class RealtimeServiceImpl {
       this.cleanupSupabaseChannel();
 
       const wsId = this.activeWorkspaceId || StorageService.getCurrentWorkspace()?.id || null;
-      const projId = this.activeProjectId && this.activeProjectId !== 'all' ? this.activeProjectId : null;
 
       // Se ainda não há workspace ativo definido, aguarda setActiveScope
       if (!wsId) return;
 
-      // Filtro estrito para cards/tasks: board ativo (project_id) ou workspace ativo (workspace_id)
-      const cardFilter = projId ? `project_id=eq.${projId}` : `workspace_id=eq.${wsId}`;
-      const channelName = projId
-        ? `operatask-ws-${wsId}-board-${projId}`
-        : `operatask-ws-${wsId}`;
+      // Canal unificado por workspace: TODOS os usuários no mesmo workspace (em qualquer quadro/aba,
+      // seja iOS, Android, Web ou Desktop) compartilham a mesma sala Broadcast e Postgres Changes.
+      const wsFilter = `workspace_id=eq.${wsId}`;
+      const channelName = `operatask-ws-${wsId}`;
 
       const channel = client
         .channel(channelName, {
@@ -668,21 +741,21 @@ class RealtimeServiceImpl {
         })
         .on(
           'postgres_changes',
-          { event: '*', schema: 'public', table: 'cards', filter: cardFilter },
+          { event: '*', schema: 'public', table: 'cards', filter: wsFilter },
           (payload: any) => {
             this.handleSupabaseDbChange(payload);
           }
         )
         .on(
           'postgres_changes',
-          { event: '*', schema: 'public', table: 'tasks', filter: cardFilter },
+          { event: '*', schema: 'public', table: 'tasks', filter: wsFilter },
           (payload: any) => {
             this.handleSupabaseDbChange(payload);
           }
         )
         .on(
           'postgres_changes',
-          { event: '*', schema: 'public', table: 'projects', filter: `workspace_id=eq.${wsId}` },
+          { event: '*', schema: 'public', table: 'projects', filter: wsFilter },
           (payload: any) => {
             this.handleSupabaseProjectChange(payload);
           }
@@ -707,7 +780,7 @@ class RealtimeServiceImpl {
         )
         .on(
           'postgres_changes',
-          { event: '*', schema: 'public', table: 'workspace_members', filter: `workspace_id=eq.${wsId}` },
+          { event: '*', schema: 'public', table: 'workspace_members', filter: wsFilter },
           async () => {
             if (SupabaseService.isConfigured()) {
               const cloudRes = await StorageService.fetchWorkspacesCloud();
@@ -732,7 +805,7 @@ class RealtimeServiceImpl {
             event: '*',
             schema: 'public',
             table: 'stock_withdrawal_records',
-            filter: projId ? `board_id=eq.${projId}` : `workspace_id=eq.${wsId}`,
+            filter: wsFilter,
           },
           (payload: any) => {
             this.handleSupabaseStockWithdrawalChange(payload);
@@ -742,17 +815,40 @@ class RealtimeServiceImpl {
           // Ignora callbacks de canais já substituídos
           if (this.supabaseChannel !== channel) return;
           if (status === 'SUBSCRIBED') {
+            const wasReconnect = this.hasSubscribedSupabaseOnce;
+            this.hasSubscribedSupabaseOnce = true;
             this.isSupabaseSubscribed = true;
-            this.setStatus('connected');
+            this.recomputeConnectionStatus();
+
+            // Descarrega broadcasts pendentes gerados durante reconexão mobile
+            if (this.pendingSupabaseBroadcasts.length > 0) {
+              const toFlush = [...this.pendingSupabaseBroadcasts];
+              this.pendingSupabaseBroadcasts = [];
+              toFlush.forEach((queued) => {
+                try {
+                  channel.send({
+                    type: 'broadcast',
+                    event: 'entity_sync',
+                    payload: queued,
+                  });
+                } catch {}
+              });
+            }
+
+            // Ao reconectar após queda ou suspensão iOS/Android, puxa imediatamente o delta da nuvem
+            if (wasReconnect) {
+              this.pullSupabaseEntities().catch(() => {});
+            }
           } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
             this.isSupabaseSubscribed = false;
+            this.recomputeConnectionStatus();
             if (!this.supabaseReconnectTimer && SupabaseService.isConfigured()) {
               this.supabaseReconnectTimer = setTimeout(() => {
                 this.supabaseReconnectTimer = null;
-                if (this.activeWorkspaceId) {
+                if (this.activeWorkspaceId && (typeof navigator === 'undefined' || navigator.onLine)) {
                   this.setupSupabaseRealtime();
                 }
-              }, 4000);
+              }, 2500);
             }
           }
         });
@@ -1077,7 +1173,18 @@ class RealtimeServiceImpl {
     ) {
       const deletedIds = getDeletedTaskIds();
       const deletedSet = new Set(deletedIds);
-      if (isDestructiveAction) {
+      if (action === 'delete_task' && meta?.targetId) {
+        try {
+          const existingRaw = localStorage.getItem(storageKey);
+          const existingArr = existingRaw ? JSON.parse(existingRaw) : [];
+          const baseList = Array.isArray(existingArr) && existingArr.length > 0 ? existingArr : data;
+          resolvedData = baseList.filter(
+            (t: any) => t && t.id && t.id !== meta.targetId && !deletedSet.has(t.id)
+          );
+        } catch {
+          resolvedData = data.filter((t: any) => t && t.id && !deletedSet.has(t.id));
+        }
+      } else if (isDestructiveAction) {
         resolvedData = data.filter((t: any) => t && t.id && !deletedSet.has(t.id));
       } else {
         try {
@@ -1097,7 +1204,18 @@ class RealtimeServiceImpl {
       entity === 'workspaces'
     ) {
       const deletedWsSet = new Set(getDeletedWorkspaceIds());
-      if (isDestructiveAction) {
+      if (action === 'delete_workspace' && meta?.targetId) {
+        try {
+          const existingRaw = localStorage.getItem(storageKey);
+          const existingArr = existingRaw ? JSON.parse(existingRaw) : [];
+          const baseList = Array.isArray(existingArr) && existingArr.length > 0 ? existingArr : data;
+          resolvedData = baseList.filter(
+            (w: any) => w?.id && w.id !== meta.targetId && !deletedWsSet.has(w.id)
+          );
+        } catch {
+          resolvedData = data.filter((w: any) => w?.id && !deletedWsSet.has(w.id));
+        }
+      } else if (isDestructiveAction) {
         resolvedData = data.filter((w: any) => w?.id && !deletedWsSet.has(w.id));
       } else {
         try {
@@ -1146,7 +1264,31 @@ class RealtimeServiceImpl {
     ) {
       const deletedProjSet = new Set(getDeletedProjectIds());
       const deletedWsSet = new Set(getDeletedWorkspaceIds());
-      if (isDestructiveAction) {
+      const isProjectDeleteById =
+        action === 'delete_project' && Boolean(meta?.targetId);
+      const isNonColumnDestructive =
+        (action.includes('delete') && !action.includes('column')) ||
+        action.includes('reset') ||
+        action.includes('replace');
+
+      if (isProjectDeleteById && meta?.targetId) {
+        try {
+          const existingRaw = localStorage.getItem(storageKey);
+          const existingArr = existingRaw ? JSON.parse(existingRaw) : [];
+          const baseList = Array.isArray(existingArr) && existingArr.length > 0 ? existingArr : data;
+          resolvedData = baseList.filter(
+            (p: any) =>
+              p?.id &&
+              p.id !== meta.targetId &&
+              !deletedProjSet.has(p.id) &&
+              !deletedWsSet.has(p.workspaceId)
+          );
+        } catch {
+          resolvedData = data.filter(
+            (p: any) => p?.id && !deletedProjSet.has(p.id) && !deletedWsSet.has(p.workspaceId)
+          );
+        }
+      } else if (isNonColumnDestructive) {
         resolvedData = data.filter(
           (p: any) => p?.id && !deletedProjSet.has(p.id) && !deletedWsSet.has(p.workspaceId)
         );
@@ -1337,6 +1479,14 @@ class RealtimeServiceImpl {
               return;
             }
             if (!(entity in ENTITY_TO_STORAGE_KEY)) return;
+            // Evita que instâncias serverless frias (array vazio) apaguem tags/notificações/fichas locais válidas
+            if (
+              Array.isArray(val) &&
+              val.length === 0 &&
+              (entity === 'tags' || entity === 'notifications' || entity === 'fichas_tecnicas')
+            ) {
+              return;
+            }
             this.notifyEntityListeners(entity as SyncEntity, val, { action: syncAction });
           });
           return true;
@@ -1387,12 +1537,12 @@ class RealtimeServiceImpl {
         console.warn('Falha no envio WebSocket (enfileirado para reconexão):', e);
         this.pendingWsBroadcasts.set(entity, message);
       }
-    } else {
+    } else if (this.hasConnectedWsOnce) {
       // Guarda a atualização mais recente por entidade para enviar assim que o WS reconectar
       this.pendingWsBroadcasts.set(entity, message);
     }
 
-    // 3. Supabase Realtime Broadcast (multiplataforma: Android, iOS, Computador)
+    // 3. Supabase Realtime Broadcast (multiplataforma: Android, iOS, Web e Desktop no mesmo workspace)
     if (this.supabaseChannel && this.isSupabaseSubscribed) {
       try {
         this.supabaseChannel.send({
@@ -1401,7 +1551,15 @@ class RealtimeServiceImpl {
           payload: message,
         });
       } catch (e) {
-        console.warn('Falha no broadcast Supabase:', e);
+        console.warn('Falha no broadcast Supabase (enfileirado):', e);
+        if (this.pendingSupabaseBroadcasts.length < 25) {
+          this.pendingSupabaseBroadcasts.push(message);
+        }
+      }
+    } else if (SupabaseService.isConfigured() && this.activeWorkspaceId) {
+      // Enfileira brevemente durante reconexão mobile (limite seguro de 25 mensagens)
+      if (this.pendingSupabaseBroadcasts.length < 25) {
+        this.pendingSupabaseBroadcasts.push(message);
       }
     }
   }

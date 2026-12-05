@@ -637,8 +637,18 @@ export default function App() {
     fetchLatestServerState();
   }, []);
 
-  // Configura subscrição Realtime filtrada pelo workspace/quadro ativo com limpeza obrigatória ao trocar/desmontar
-  // e recarrega os dados mais recentes da nuvem do Supabase
+  // Mantém UM canal Supabase Realtime unificado por workspace (limpeza apenas ao trocar de workspace ou desmontar)
+  // Assim trocar entre quadros dentro do mesmo workspace não desconecta nem atrasa eventos em tempo real
+  useEffect(() => {
+    const wsId = currentWorkspace?.id || null;
+    RealtimeService.setActiveScope(wsId, selectedProjectId && selectedProjectId !== 'all' ? selectedProjectId : null);
+
+    return () => {
+      RealtimeService.cleanupSupabaseChannel();
+    };
+  }, [currentWorkspace?.id]);
+
+  // Atualiza escopo de board ativo e sincroniza dados da nuvem sem derrubar o canal Realtime do workspace
   useEffect(() => {
     const wsId = currentWorkspace?.id || null;
     const activeBoardId = selectedProjectId && selectedProjectId !== 'all' ? selectedProjectId : null;
@@ -671,13 +681,13 @@ export default function App() {
           });
         }
       });
-      StorageService.fetchTasksCloud(wsId, activeBoardId || undefined).then((res) => {
+      StorageService.fetchTasksCloud(wsId).then((res) => {
         if (res.success && Array.isArray(res.tasks)) {
           remoteSyncSkipRef.current.tasks = true;
           setTasks((prev) => mergeTaskLists(prev, res.tasks, getDeletedTaskIds()));
         }
       });
-      StorageService.fetchStockWithdrawalsCloud(wsId, activeBoardId || undefined).then((res) => {
+      StorageService.fetchStockWithdrawalsCloud(wsId).then((res) => {
         if (res.success && Array.isArray(res.records)) {
           setStockWithdrawals((prev) =>
             mergeStockWithdrawalLogs(prev, res.records, getDeletedWorkspaceIds(), 500)
@@ -685,11 +695,6 @@ export default function App() {
         }
       });
     }
-
-    return () => {
-      // Limpeza garantida ao trocar de workspace/board ou desmontar para evitar canais duplicados
-      RealtimeService.cleanupSupabaseChannel();
-    };
   }, [currentWorkspace?.id, selectedProjectId]);
 
   // Detecção de retorno do Stripe Checkout (?checkout_success=true ou ?checkout_canceled=true)
@@ -800,12 +805,11 @@ export default function App() {
     const unsubTasks = RealtimeService.subscribe('tasks', (incomingTasks: Task[], meta) => {
       if (Array.isArray(incomingTasks)) {
         const action = String(meta?.action || '');
+        // Apenas ações explicitamente destrutivas substituem a lista; reconciliações HTTP/nuvem sempre mesclam com tombstones
         const isAuthoritativeReplace =
           action.includes('delete') ||
           action.includes('reset') ||
-          action.includes('replace') ||
-          action === 'http_sync' ||
-          action === 'supabase_sync';
+          action.includes('replace');
         const deletedIds = getDeletedTaskIds();
         const deletedWsIds = new Set(getDeletedWorkspaceIds());
         const deletedProjIds = new Set(getDeletedProjectIds());
@@ -819,10 +823,12 @@ export default function App() {
             !deletedWsIds.has(t.workspaceId)
         );
 
+        let mergedSnapshot: Task[] = filteredIncoming;
         setTasks((prev) => {
           const next = isAuthoritativeReplace
             ? filteredIncoming
             : mergeTaskLists(prev, filteredIncoming, deletedIds);
+          mergedSnapshot = next;
           if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
           remoteSyncSkipRef.current.tasks = true;
           return next;
@@ -837,7 +843,9 @@ export default function App() {
             setIsTaskModalOpen(false);
             return null;
           }
-          const fresh = filteredIncoming.find((t) => t.id === currentOpen.id);
+          const fresh =
+            mergedSnapshot.find((t) => t.id === currentOpen.id) ||
+            filteredIncoming.find((t) => t.id === currentOpen.id);
           if (!fresh) return currentOpen;
           // Permite reconciliação transparente em tempo real dentro do TaskModal sem sobrescrever campos em edição ativa
           if (JSON.stringify(fresh) === JSON.stringify(currentOpen)) return currentOpen;
@@ -891,6 +899,7 @@ export default function App() {
         const cleanIncoming = incomingWorkspaces.filter((w) => w && w.id && !deletedWsIds.has(w.id));
         if (cleanIncoming.length === 0) return;
 
+        // Evita que polling http_sync de instância serverless fria substitua workspaces reais existentes
         const isAuthoritative =
           action.includes('reset') ||
           action.includes('replace') ||
@@ -899,9 +908,7 @@ export default function App() {
           action === 'sync_user_workspaces' ||
           action === 'update_workspace' ||
           action === 'reorder_workspaces' ||
-          action === 'enroll_members' ||
-          action === 'http_sync' ||
-          action === 'supabase_sync';
+          action === 'enroll_members';
 
         let resolvedList: Workspace[] = [];
         setWorkspaces((prev) => {
@@ -1714,9 +1721,12 @@ export default function App() {
         return;
       }
 
+      const prevTaskMs = existingTask
+        ? Date.parse(existingTask.updatedAt || existingTask.createdAt || '') || 0
+        : 0;
       const updatedFields: Partial<Task> = {
         ...partialDiff,
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(Math.max(Date.now(), prevTaskMs + 1)).toISOString(),
       };
 
       const mergedSnapshot: Task | undefined = existingTask

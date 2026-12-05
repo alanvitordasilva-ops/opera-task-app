@@ -103,6 +103,13 @@ export class SupabaseService {
             autoRefreshToken: true,
             detectSessionInUrl: true,
           },
+          realtime: {
+            params: {
+              eventsPerSecond: 20,
+            },
+            heartbeatIntervalMs: 15000,
+            timeout: 10000,
+          },
         });
         return this.client;
       } catch (err) {

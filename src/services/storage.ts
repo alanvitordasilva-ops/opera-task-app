@@ -505,8 +505,8 @@ function emitSaveStatus(partial: Partial<SaveStatus>) {
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
     emitSaveStatus({ isOnline: true });
-    // Tenta flush imediato para a nuvem
-    StorageService.syncWithCloud();
+    // Reenvia imediatamente mutações acumuladas durante queda de sinal/offline
+    StorageService.flushPendingSyncQueue().catch(() => {});
   });
 
   window.addEventListener('offline', () => {
@@ -515,7 +515,104 @@ if (typeof window !== 'undefined') {
 }
 
 const debounceTimers: Record<string, any> = {};
+const debounceRunners: Record<string, () => void> = {};
 let pendingCount = 0;
+
+/**
+ * Gera um timestamp ISO estritamente monotônico em relação aos timestamps anteriores conhecidos,
+ * evitando que diferenças de relógio (clock skew) entre iOS, Android, Windows e Mac façam
+ * uma edição mais recente ser descartada como "mais antiga".
+ */
+function getMonotonicIsoTimestamp(...previousTimestamps: Array<string | null | undefined>): string {
+  let maxPrevMs = 0;
+  for (const ts of previousTimestamps) {
+    if (!ts) continue;
+    const parsed = Date.parse(ts);
+    if (!Number.isNaN(parsed) && parsed > maxPrevMs) {
+      maxPrevMs = parsed;
+    }
+  }
+  return new Date(Math.max(Date.now(), maxPrevMs + 1)).toISOString();
+}
+
+// ============================================================
+// FILA PERSISTENTE DE REENVIO OFFLINE / REDE MÓVEL INSTÁVEL
+// ============================================================
+const PENDING_SYNC_QUEUE_KEY = 'operatask_pending_sync_queue_v1';
+
+interface PendingSyncOp {
+  key: string;
+  type:
+    | 'create_task'
+    | 'update_task'
+    | 'patch_checklist'
+    | 'delete_task'
+    | 'create_project'
+    | 'update_project'
+    | 'delete_project'
+    | 'stock_withdrawal';
+  id: string;
+  payload?: any;
+  createdAt: string;
+}
+
+let isFlushingPendingQueue = false;
+
+function readPendingSyncQueue(): PendingSyncOp[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(PENDING_SYNC_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingSyncQueue(ops: PendingSyncOp[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (ops.length === 0) {
+      localStorage.removeItem(PENDING_SYNC_QUEUE_KEY);
+    } else {
+      localStorage.setItem(PENDING_SYNC_QUEUE_KEY, JSON.stringify(ops.slice(-150)));
+    }
+  } catch {}
+}
+
+function enqueuePendingSync(op: Omit<PendingSyncOp, 'key' | 'createdAt'>): void {
+  if (typeof window === 'undefined') return;
+  const key = op.type === 'patch_checklist' ? `${op.type}:${op.id}:${op.payload?.itemId || Date.now()}` : `${op.type}:${op.id}`;
+  const queue = readPendingSyncQueue();
+  const idx = queue.findIndex((item) => item.key === key);
+  const entry: PendingSyncOp = {
+    ...op,
+    key,
+    createdAt: new Date().toISOString(),
+  };
+
+  if (idx !== -1 && (op.type === 'update_task' || op.type === 'update_project')) {
+    // Mescla campos parciais pendentes do mesmo registro
+    queue[idx] = {
+      ...queue[idx],
+      payload: {
+        ...(queue[idx].payload || {}),
+        ...(op.payload || {}),
+        updates: {
+          ...(queue[idx].payload?.updates || {}),
+          ...(op.payload?.updates || {}),
+        },
+      },
+      createdAt: entry.createdAt,
+    };
+  } else if (idx !== -1) {
+    queue[idx] = entry;
+  } else {
+    queue.push(entry);
+  }
+  writePendingSyncQueue(queue);
+}
 
 let _serverApiAvailable: boolean = true;
 
@@ -659,12 +756,15 @@ function handleSaveMutation(
     if (debounceTimers[entityKey]) {
       clearTimeout(debounceTimers[entityKey]);
       delete debounceTimers[entityKey];
+      delete debounceRunners[entityKey];
     }
     runPersistence();
   } else {
     if (debounceTimers[entityKey]) clearTimeout(debounceTimers[entityKey]);
+    debounceRunners[entityKey] = runPersistence;
     debounceTimers[entityKey] = setTimeout(() => {
       delete debounceTimers[entityKey];
+      delete debounceRunners[entityKey];
       runPersistence();
     }, 300);
   }
@@ -738,6 +838,119 @@ export const StorageService = {
         state: 'error',
         errorMessage: err.message || 'Erro ao tentar salvar novamente.',
       });
+    }
+  },
+
+  /**
+   * Executa imediatamente qualquer salvamento debounced pendente (essencial ao trocar de app ou bloquear tela no iOS/Android).
+   */
+  flushPendingDebounce(): void {
+    const keys = Object.keys(debounceTimers);
+    keys.forEach((key) => {
+      const timer = debounceTimers[key];
+      const runner = debounceRunners[key];
+      if (timer) clearTimeout(timer);
+      delete debounceTimers[key];
+      delete debounceRunners[key];
+      if (typeof runner === 'function') {
+        try {
+          runner();
+        } catch {}
+      }
+    });
+  },
+
+  hasPendingSyncQueue(): boolean {
+    return readPendingSyncQueue().length > 0;
+  },
+
+  /**
+   * Reenvia todas as mutações pendentes acumuladas durante quedas de rede ou modo offline (4G/5G/iOS/Android).
+   */
+  async flushPendingSyncQueue(): Promise<void> {
+    if (typeof window === 'undefined') return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (isFlushingPendingQueue) return;
+
+    const queue = readPendingSyncQueue();
+    if (queue.length === 0) return;
+
+    isFlushingPendingQueue = true;
+    const remaining: PendingSyncOp[] = [];
+
+    try {
+      for (const op of queue) {
+        let ok = true;
+        try {
+          if (op.type === 'create_project') {
+            const proj = this.getProjects().find((p) => p.id === op.id) || op.payload?.project;
+            if (proj && SupabaseService.isConfigured()) {
+              const ws = this.getWorkspaces().find((w) => w.id === proj.workspaceId);
+              const res = await SupabaseService.createProject(proj, ws);
+              ok = res.success;
+            }
+          } else if (op.type === 'update_project') {
+            const proj = this.getProjects().find((p) => p.id === op.id);
+            if (proj && SupabaseService.isConfigured()) {
+              const ws = this.getWorkspaces().find((w) => w.id === proj.workspaceId);
+              const res = await SupabaseService.updateProject(op.id, op.payload?.updates || proj, proj, ws);
+              ok = res.success;
+            }
+          } else if (op.type === 'delete_project') {
+            if (SupabaseService.isConfigured()) {
+              const res = await SupabaseService.deleteProject(op.id);
+              ok = res.success;
+            }
+          } else if (op.type === 'create_task') {
+            const task = this.getTasks().find((t) => t.id === op.id) || op.payload?.task;
+            if (task && SupabaseService.isConfigured()) {
+              const proj = this.getProjects().find((p) => p.id === task.projectId);
+              const ws = this.getWorkspaces().find((w) => w.id === task.workspaceId);
+              const res = await SupabaseService.createTask(task, proj, ws);
+              ok = res.success;
+            }
+          } else if (op.type === 'update_task') {
+            const latestTask = this.getTasks().find((t) => t.id === op.id);
+            if (latestTask && SupabaseService.isConfigured()) {
+              const updates = op.payload?.updates || {};
+              const res = await SupabaseService.updateTask(op.id, updates);
+              if (!res.success || !res.task) {
+                const proj = this.getProjects().find((p) => p.id === latestTask.projectId);
+                const ws = this.getWorkspaces().find((w) => w.id === latestTask.workspaceId);
+                const createRes = await SupabaseService.createTask(latestTask, proj, ws);
+                ok = createRes.success;
+              }
+            }
+          } else if (op.type === 'patch_checklist') {
+            if (SupabaseService.isConfigured() && op.payload) {
+              const res = await SupabaseService.patchTaskChecklistItem(op.id, op.payload);
+              ok = res.success;
+            }
+          } else if (op.type === 'delete_task') {
+            if (SupabaseService.isConfigured()) {
+              const res = await SupabaseService.deleteTask(op.id);
+              ok = res.success;
+            }
+          } else if (op.type === 'stock_withdrawal') {
+            if (SupabaseService.isConfigured() && op.payload) {
+              const res = await SupabaseService.createStockWithdrawalRecord(op.payload);
+              ok = res.success;
+            }
+          }
+        } catch {
+          ok = false;
+        }
+
+        if (!ok) {
+          remaining.push(op);
+        }
+      }
+      writePendingSyncQueue(remaining);
+      if (remaining.length === 0) {
+        emitSaveStatus({ state: 'saved', lastSavedAt: new Date().toISOString(), errorMessage: undefined });
+      }
+    } finally {
+      isFlushingPendingQueue = false;
     }
   },
 
@@ -1742,8 +1955,8 @@ export const StorageService = {
     localStorage.setItem(STORAGE_KEYS.PROJECTS, JSON.stringify(nextList));
     writeIndexedDB(STORAGE_KEYS.PROJECTS, nextList).catch(() => {});
 
-    // 2. Broadcast em tempo real para outras abas / dispositivos
-    RealtimeService.broadcast('projects', nextList, {
+    // 2. Broadcast delta compacto em tempo real para outras abas / dispositivos (rápido em 4G/5G/iOS/Android)
+    RealtimeService.broadcast('projects', [enrichedProject], {
       action: 'create_project',
       targetId: enrichedProject.id,
       userName: enrichedProject.name,
@@ -1776,7 +1989,7 @@ export const StorageService = {
         .catch(() => {});
     }
 
-    // 4. Persistência direta no Supabase com auto-recuperação de FK do workspace pai
+    // 4. Persistência direta no Supabase com auto-recuperação de FK do workspace pai e reenvio offline
     if (SupabaseService.isConfigured()) {
       emitSaveStatus({ state: 'saving' });
       try {
@@ -1790,11 +2003,13 @@ export const StorageService = {
           emitSaveStatus({ state: 'saved', lastSavedAt: new Date().toISOString() });
           return { success: true, project: savedProject };
         }
+        enqueuePendingSync({ type: 'create_project', id: enrichedProject.id, payload: { project: enrichedProject } });
         const errMsg = cloudRes.error || 'Falha ao gravar o quadro no banco de dados.';
         console.warn('[StorageService] Falha ao criar projeto no Supabase:', errMsg);
         emitSaveStatus({ state: 'error', errorMessage: errMsg });
         return { success: false, project: enrichedProject, error: errMsg };
       } catch (e: any) {
+        enqueuePendingSync({ type: 'create_project', id: enrichedProject.id, payload: { project: enrichedProject } });
         const errMsg = e?.message || 'Erro inesperado ao salvar quadro no Supabase.';
         console.warn('[StorageService] Falha ao criar projeto no Supabase:', e);
         emitSaveStatus({ state: 'error', errorMessage: errMsg });
@@ -1999,12 +2214,20 @@ export const StorageService = {
       return { success: true };
     }
 
-    const nowIso = new Date().toISOString();
+    const nowIso = getMonotonicIsoTimestamp(existingProject?.updatedAt, existingProject?.createdAt);
     const nextList = current.map((p) =>
       p.id === projectId ? { ...p, ...minimalUpdates, updatedAt: nowIso } : p
     );
     const updatedProject = nextList.find((p) => p.id === projectId);
-    this.saveProjects(nextList, true, { action, targetId: projectId, skipCloudPush: true });
+    localStorage.setItem(STORAGE_KEYS.PROJECTS, JSON.stringify(nextList));
+    writeIndexedDB(STORAGE_KEYS.PROJECTS, nextList).catch(() => {});
+
+    if (updatedProject) {
+      RealtimeService.broadcast('projects', [updatedProject], {
+        action,
+        targetId: projectId,
+      });
+    }
 
     if (updatedProject && typeof window !== 'undefined' && isServerApiAvailable()) {
       const deltaPayload = JSON.stringify({
@@ -2018,7 +2241,14 @@ export const StorageService = {
         headers: { 'Content-Type': 'application/json' },
         body: deltaPayload,
         keepalive: deltaPayload.length < 60000,
-      }).catch(() => {});
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            const json = await res.json().catch(() => null);
+            if (json?.version) RealtimeService.updateKnownServerVersion(Number(json.version));
+          }
+        })
+        .catch(() => {});
     }
 
     if (SupabaseService.isConfigured()) {
@@ -2026,8 +2256,12 @@ export const StorageService = {
         const parentWorkspace = updatedProject
           ? this.getWorkspaces().find((w) => w.id === updatedProject.workspaceId)
           : undefined;
-        await SupabaseService.updateProject(projectId, minimalUpdates, updatedProject, parentWorkspace);
+        const cloudRes = await SupabaseService.updateProject(projectId, minimalUpdates, updatedProject, parentWorkspace);
+        if (!cloudRes.success) {
+          enqueuePendingSync({ type: 'update_project', id: projectId, payload: { updates: minimalUpdates } });
+        }
       } catch (e: any) {
+        enqueuePendingSync({ type: 'update_project', id: projectId, payload: { updates: minimalUpdates } });
         console.warn('[StorageService] Falha ao atualizar projeto no Supabase:', e);
       }
     }
@@ -3476,17 +3710,52 @@ export const StorageService = {
    */
   async createTaskAsync(task: Task): Promise<{ success: boolean; task: Task }> {
     clearTaskDeleted(task.id);
+    const normalizedTask: Task = {
+      ...task,
+      createdAt: task.createdAt || new Date().toISOString(),
+      updatedAt: getMonotonicIsoTimestamp(task.updatedAt, task.createdAt),
+    };
+
     // 1. Atualiza estado local imediatamente
     const current = this.getTasks();
-    const nextList = [task, ...current.filter((t) => t.id !== task.id)];
-    this.saveTasks(nextList, true, { action: 'create_task', targetId: task.id, skipCloudPush: true });
+    const nextList = [normalizedTask, ...current.filter((t) => t.id !== normalizedTask.id)];
+    localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(nextList));
+    writeIndexedDB(STORAGE_KEYS.TASKS, nextList).catch(() => {});
 
-    // 2. Persiste diretamente no Supabase se configurado (com auto-recuperação de FK do quadro pai)
+    // 2. Broadcast delta compacto (apenas o card criado) + persistência delta com keepalive
+    RealtimeService.broadcast('tasks', [normalizedTask], {
+      action: 'create_task',
+      targetId: normalizedTask.id,
+    });
+
+    if (typeof window !== 'undefined' && isServerApiAvailable()) {
+      const deltaPayload = JSON.stringify({
+        tasks: [normalizedTask],
+        clientId: RealtimeService.getClientId(),
+        action: 'create_task',
+      });
+      fetch('/api/sync/state', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: deltaPayload,
+        keepalive: deltaPayload.length < 60000,
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            const json = await res.json().catch(() => null);
+            if (json?.version) RealtimeService.updateKnownServerVersion(Number(json.version));
+          }
+        })
+        .catch(() => {});
+    }
+
+    // 3. Persiste diretamente no Supabase se configurado (com auto-recuperação de FK e reenvio offline)
     if (SupabaseService.isConfigured()) {
       try {
-        const fallbackProject = this.getProjects().find((p) => p.id === task.projectId);
-        const fallbackWorkspace = this.getWorkspaces().find((w) => w.id === task.workspaceId);
-        const cloudRes = await SupabaseService.createTask(task, fallbackProject, fallbackWorkspace);
+        const fallbackProject = this.getProjects().find((p) => p.id === normalizedTask.projectId);
+        const fallbackWorkspace = this.getWorkspaces().find((w) => w.id === normalizedTask.workspaceId);
+        const cloudRes = await SupabaseService.createTask(normalizedTask, fallbackProject, fallbackWorkspace);
         if (cloudRes.success && cloudRes.task) {
           // Re-lê a lista MAIS RECENTE do storage após await para jamais perder outros cards adicionados concorrentemente
           const latest = this.getTasks();
@@ -3495,11 +3764,13 @@ export const StorageService = {
           writeIndexedDB(STORAGE_KEYS.TASKS, updatedList).catch(() => {});
           return { success: true, task: cloudRes.task };
         }
+        enqueuePendingSync({ type: 'create_task', id: normalizedTask.id, payload: { task: normalizedTask } });
       } catch (e) {
+        enqueuePendingSync({ type: 'create_task', id: normalizedTask.id, payload: { task: normalizedTask } });
         console.warn('[StorageService] Erro ao criar tarefa no Supabase:', e);
       }
     }
-    return { success: true, task };
+    return { success: true, task: normalizedTask };
   },
 
   /**
@@ -3592,24 +3863,38 @@ export const StorageService = {
     }
 
     const expectedUpdatedAt = options?.expectedUpdatedAt || existingLocal?.updatedAt;
-    const nowIso = updates.updatedAt || new Date().toISOString();
+    // Timestamp monotônico protege contra clock skew entre dispositivos iOS/Android/Desktop
+    const nowIso = getMonotonicIsoTimestamp(
+      updates.updatedAt,
+      existingLocal?.updatedAt,
+      existingLocal?.createdAt,
+      options?.expectedUpdatedAt
+    );
     const normalizedUpdates: Partial<Task> = { ...partialDiff, updatedAt: nowIso };
 
     // 1. Atualiza estado local imediatamente (otimista)
-    const updatedList = existingLocal
-      ? current.map((t) => (t.id === taskId ? { ...t, ...normalizedUpdates } : t))
+    const optimisticTask: Task | undefined = existingLocal
+      ? { ...existingLocal, ...normalizedUpdates }
       : fallbackFullTask
-      ? [{ ...fallbackFullTask, ...normalizedUpdates }, ...current]
+      ? { ...fallbackFullTask, ...normalizedUpdates }
+      : undefined;
+
+    const updatedList = existingLocal
+      ? current.map((t) => (t.id === taskId ? (optimisticTask as Task) : t))
+      : optimisticTask
+      ? [optimisticTask, ...current]
       : current;
 
     localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(updatedList));
     writeIndexedDB(STORAGE_KEYS.TASKS, updatedList).catch(() => {});
 
-    // Broadcast em tempo real para outras abas / dispositivos
-    RealtimeService.broadcast('tasks', updatedList, {
-      action: 'update_task',
-      targetId: taskId,
-    });
+    // Broadcast delta compacto (apenas o card alterado) para resposta instantânea em 4G/5G/iOS/Android
+    if (optimisticTask) {
+      RealtimeService.broadcast('tasks', [optimisticTask], {
+        action: 'update_task',
+        targetId: taskId,
+      });
+    }
 
     // 2. Envia patch parcial ao servidor central (/api/sync/state) com verificação de conflito por updatedAt
     if (typeof window !== 'undefined' && isServerApiAvailable()) {
@@ -3660,7 +3945,7 @@ export const StorageService = {
         .catch(() => {});
     }
 
-    // 3. Persiste parcialmente no Supabase com proteção de conflito por timestamp (`updated_at`)
+    // 3. Persiste parcialmente no Supabase com proteção de conflito por timestamp (`updated_at`) e fila de reenvio
     if (SupabaseService.isConfigured()) {
       try {
         const cloudRes = await SupabaseService.updateTask(taskId, normalizedUpdates, {
@@ -3706,10 +3991,20 @@ export const StorageService = {
         if (!cloudRes.success || !cloudRes.task) {
           const fullTask = this.getTasks().find((t) => t.id === taskId) || fallbackFullTask;
           if (fullTask) {
-            await SupabaseService.createTask({ ...fullTask, ...normalizedUpdates });
+            const fallbackProject = this.getProjects().find((p) => p.id === fullTask.projectId);
+            const fallbackWorkspace = this.getWorkspaces().find((w) => w.id === fullTask.workspaceId);
+            const createRes = await SupabaseService.createTask(
+              { ...fullTask, ...normalizedUpdates },
+              fallbackProject,
+              fallbackWorkspace
+            );
+            if (!createRes.success) {
+              enqueuePendingSync({ type: 'update_task', id: taskId, payload: { updates: normalizedUpdates } });
+            }
           }
         }
       } catch (e) {
+        enqueuePendingSync({ type: 'update_task', id: taskId, payload: { updates: normalizedUpdates } });
         console.warn('[StorageService] Erro ao atualizar tarefa no Supabase:', e);
       }
     }
@@ -3725,11 +4020,16 @@ export const StorageService = {
     taskId: string,
     patch: ChecklistPatch
   ): Promise<{ success: boolean; task?: Task }> {
-    const nowIso = patch.updatedAt || new Date().toISOString();
+    const current = this.getTasks();
+    const existingTask = current.find((t) => t.id === taskId);
+    if (!existingTask) {
+      return { success: false };
+    }
+
+    const nowIso = getMonotonicIsoTimestamp(patch.updatedAt, existingTask.updatedAt, existingTask.createdAt);
     const safePatch: ChecklistPatch = { ...patch, updatedAt: nowIso };
 
     // 1. Aplica apenas a alteração do item específico no estado local
-    const current = this.getTasks();
     let updatedTask: Task | undefined;
     const nextList = current.map((t) => {
       if (t.id !== taskId) return t;
@@ -3749,8 +4049,8 @@ export const StorageService = {
     localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(nextList));
     writeIndexedDB(STORAGE_KEYS.TASKS, nextList).catch(() => {});
 
-    // 2. Broadcast imediato para dispositivos conectados
-    RealtimeService.broadcast('tasks', nextList, {
+    // 2. Broadcast delta compacto (apenas o card modificado) para dispositivos conectados
+    RealtimeService.broadcast('tasks', [updatedTask], {
       action: 'patch_checklist_item',
       targetId: taskId,
     });
@@ -3803,7 +4103,9 @@ export const StorageService = {
           });
           return { success: true, task: cloudRes.task };
         }
+        enqueuePendingSync({ type: 'patch_checklist', id: taskId, payload: safePatch });
       } catch (e) {
+        enqueuePendingSync({ type: 'patch_checklist', id: taskId, payload: safePatch });
         console.warn('[StorageService] Erro ao aplicar patch isolado de checklist no Supabase:', e);
       }
     }
@@ -4026,20 +4328,45 @@ export const StorageService = {
     const current = this.getStockWithdrawals();
     const merged = mergeStockWithdrawalLogs(current, [record], getDeletedWorkspaceIds(), 500);
 
-    // 1. Persiste imediatamente no armazenamento local e transmite em tempo real (Broadcast + WS + /api/sync/state)
+    // 1. Persiste imediatamente no armazenamento local e transmite delta compacto em tempo real
     localStorage.setItem(STORAGE_KEYS.STOCK_WITHDRAWALS, JSON.stringify(merged));
     writeIndexedDB(STORAGE_KEYS.STOCK_WITHDRAWALS, merged).catch(() => {});
-    handleSaveMutation(STORAGE_KEYS.STOCK_WITHDRAWALS, merged, true, {
+    RealtimeService.broadcast('stock_withdrawals', [record], {
       action: 'add_stock_withdrawal',
       targetId: record.id,
-      skipCloudPush: true,
     });
 
-    // 2. Persiste diretamente no Supabase vinculado a workspace_id e board_id
+    if (typeof window !== 'undefined' && isServerApiAvailable()) {
+      const deltaPayload = JSON.stringify({
+        stock_withdrawals: [record],
+        clientId: RealtimeService.getClientId(),
+        action: 'add_stock_withdrawal',
+      });
+      fetch('/api/sync/state', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: deltaPayload,
+        keepalive: deltaPayload.length < 60000,
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            const json = await res.json().catch(() => null);
+            if (json?.version) RealtimeService.updateKnownServerVersion(Number(json.version));
+          }
+        })
+        .catch(() => {});
+    }
+
+    // 2. Persiste diretamente no Supabase vinculado a workspace_id e board_id (com fila offline)
     if (SupabaseService.isConfigured()) {
       try {
-        await SupabaseService.createStockWithdrawalRecord(record);
+        const res = await SupabaseService.createStockWithdrawalRecord(record);
+        if (!res.success) {
+          enqueuePendingSync({ type: 'stock_withdrawal', id: record.id, payload: record });
+        }
       } catch (err) {
+        enqueuePendingSync({ type: 'stock_withdrawal', id: record.id, payload: record });
         console.warn('[StorageService] Aviso ao gravar registro de retirada no Supabase:', err);
       }
     }

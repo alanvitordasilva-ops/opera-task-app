@@ -643,8 +643,45 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     };
   };
 
+  const flushPendingAutoSaveRef = useRef<() => void>(() => {});
+  flushPendingAutoSaveRef.current = () => {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    if (taskToEdit && hasDirtyChangesRef.current && title.trim()) {
+      hasDirtyChangesRef.current = false;
+      const partial = buildPartialUpdatePayload();
+      if (partial) {
+        onSaveTask(partial);
+      }
+    }
+  };
+
+  // Garante flush imediato ao trocar de app ou bloquear a tela no iOS / Android
   useEffect(() => {
-    if (!isOpen || !taskToEdit || isHydratingRef.current || !title.trim()) return;
+    if (!isOpen || !taskToEdit) return;
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingAutoSaveRef.current();
+      }
+    };
+    const onPageHide = () => {
+      flushPendingAutoSaveRef.current();
+    };
+    document.addEventListener('visibilitychange', onHidden);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onHidden);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [isOpen, taskToEdit?.id]);
+
+  useEffect(() => {
+    if (!isOpen || !taskToEdit || !title.trim()) return;
+    // Se uma atualização remota chegou enquanto o usuário digitava outro campo,
+    // NÃO cancela o timer de auto-save já agendado pelo usuário
+    if (isHydratingRef.current) return;
 
     hasDirtyChangesRef.current = true;
     if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
@@ -656,10 +693,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       if (partial) {
         onSaveTask(partial);
       }
-    }, 350);
+    }, 300);
 
     return () => {
-      if (autoSaveTimerRef.current) {
+      // Só limpa o timer no cleanup se não houver edição local suja ou se o modal estiver fechando
+      if (autoSaveTimerRef.current && !hasDirtyChangesRef.current) {
         clearTimeout(autoSaveTimerRef.current);
       }
     };
@@ -683,17 +721,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   ]);
 
   const handleCloseWithFlush = () => {
-    if (autoSaveTimerRef.current) {
-      clearTimeout(autoSaveTimerRef.current);
-      autoSaveTimerRef.current = null;
-    }
-    if (taskToEdit && hasDirtyChangesRef.current && title.trim()) {
-      hasDirtyChangesRef.current = false;
-      const partial = buildPartialUpdatePayload();
-      if (partial) {
-        onSaveTask(partial);
-      }
-    }
+    flushPendingAutoSaveRef.current();
     onClose();
   };
 

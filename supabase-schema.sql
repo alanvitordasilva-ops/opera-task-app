@@ -745,9 +745,30 @@ BEGIN
 END $$;
 
 DO $$
+DECLARE
+  tbl TEXT;
 BEGIN
-  ALTER PUBLICATION supabase_realtime ADD TABLE public.stock_withdrawal_records;
-EXCEPTION WHEN duplicate_object THEN NULL;
+  FOREACH tbl IN ARRAY ARRAY[
+    'workspaces',
+    'workspace_members',
+    'projects',
+    'cards',
+    'tasks',
+    'profiles',
+    'fichas_tecnicas',
+    'stock_withdrawal_records'
+  ]
+  LOOP
+    BEGIN
+      EXECUTE format('ALTER TABLE public.%I REPLICA IDENTITY FULL', tbl);
+    EXCEPTION WHEN undefined_table THEN NULL;
+    END;
+
+    BEGIN
+      EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I', tbl);
+    EXCEPTION WHEN duplicate_object OR undefined_table THEN NULL;
+    END;
+  END LOOP;
 END $$;
 
 

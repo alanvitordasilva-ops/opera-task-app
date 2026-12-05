@@ -237,7 +237,11 @@ function operataskRealtimePlugin() {
                   ).slice(0, 2000);
                 }
                 const deletedTaskSet = new Set<string>(sharedCache.deletedTaskIds || []);
-                if (isResetOrDelete) {
+                if (action === 'delete_task' && targetId) {
+                  sharedCache.tasks = (sharedCache.tasks || []).filter(
+                    (t: any) => t?.id && t.id !== targetId && !deletedTaskSet.has(t.id)
+                  );
+                } else if (isResetOrDelete) {
                   sharedCache.tasks = data.payload.filter((t: any) => t?.id && !deletedTaskSet.has(t.id));
                 } else {
                   const getTs = (t: any) => {
@@ -264,16 +268,22 @@ function operataskRealtimePlugin() {
                   ).slice(0, 2000);
                 }
                 const deletedProjSet = new Set<string>(sharedCache.deletedProjectIds || []);
-                if (isResetOrDelete || action.includes('column') || action === 'update_project') {
+                if (action === 'delete_project' && targetId) {
+                  sharedCache.projects = (sharedCache.projects || []).filter(
+                    (p: any) => p?.id && p.id !== targetId && !deletedProjSet.has(p.id)
+                  );
+                } else if (action.includes('reset') || (action.includes('delete') && !action.includes('column'))) {
                   sharedCache.projects = data.payload.filter((p: any) => p?.id && !deletedProjSet.has(p.id));
                 } else {
+                  // Mescla por ID (preserva demais quadros do servidor mesmo quando o cliente envia um delta compacto de 1 quadro)
                   const projMap = new Map<string, any>();
                   (sharedCache.projects || []).forEach((p: any) => {
                     if (p?.id && !deletedProjSet.has(p.id)) projMap.set(p.id, p);
                   });
                   data.payload.forEach((p: any) => {
                     if (p?.id && !deletedProjSet.has(p.id)) {
-                      projMap.set(p.id, { ...projMap.get(p.id), ...p });
+                      const prev = projMap.get(p.id);
+                      projMap.set(p.id, prev ? { ...prev, ...p } : p);
                     }
                   });
                   sharedCache.projects = Array.from(projMap.values());
@@ -285,7 +295,11 @@ function operataskRealtimePlugin() {
                   ).slice(0, 500);
                 }
                 const deletedWsSet = new Set<string>(sharedCache.deletedWorkspaceIds || []);
-                if (isAuthoritativeWs) {
+                if (action === 'delete_workspace' && targetId) {
+                  sharedCache.workspaces = (sharedCache.workspaces || []).filter(
+                    (w: any) => w?.id && w.id !== targetId && !deletedWsSet.has(w.id)
+                  );
+                } else if (isAuthoritativeWs) {
                   sharedCache.workspaces = data.payload.filter((w: any) => w?.id && !deletedWsSet.has(w.id));
                 } else {
                   const wsMap = new Map<string, any>();
@@ -1936,6 +1950,14 @@ export default defineConfig(() => {
           skipWaiting: true,
           clientsClaim: true,
           runtimeCaching: [
+            {
+              urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^https:\/\/[a-z0-9-]+\.supabase\.co\/(rest|auth)\/.*/i,
+              handler: 'NetworkOnly',
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
