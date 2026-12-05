@@ -217,10 +217,10 @@ export const MasterPlansTab: React.FC<MasterPlansTabProps> = ({ onShowToast }) =
                   <div className="flex items-center justify-between">
                     <span className="text-slate-500 dark:text-slate-400 flex items-center gap-1.5 font-medium">
                       <Layers className="w-3.5 h-3.5 text-blue-500" />
-                      Limite de Quadros:
+                      Quadros e Cards:
                     </span>
-                    <span className="font-extrabold text-slate-900 dark:text-slate-100">
-                      {plan.maxBoards >= 999 ? 'Ilimitado' : `Até ${plan.maxBoards}`}
+                    <span className="font-extrabold text-emerald-700 dark:text-emerald-400">
+                      Ilimitados
                     </span>
                   </div>
 
@@ -459,21 +459,13 @@ export const MasterPlansTab: React.FC<MasterPlansTabProps> = ({ onShowToast }) =
                 <div>
                   <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1 flex items-center gap-1.5">
                     <Layers className="w-4 h-4 text-blue-600" />
-                    Limite Máximo de Quadros (Boards) *
+                    Quadros e Cards por Workspace
                   </label>
-                  <input
-                    type="number"
-                    min="1"
-                    max="999"
-                    required
-                    value={editingPlan.maxBoards}
-                    onChange={(e) =>
-                      setEditingPlan({ ...editingPlan, maxBoards: Math.max(1, parseInt(e.target.value) || 1) })
-                    }
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-bold focus:ring-2 focus:ring-[#34B1AC]"
-                  />
+                  <div className="w-full px-3 py-2 text-xs rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 font-bold">
+                    Ilimitados (sem restrição)
+                  </div>
                   <span className="text-[10px] text-slate-500 mt-1 block">
-                    Bloqueia criação de novos quadros após o limite.
+                    A criação de quadros e cards não possui limite em nenhum plano.
                   </span>
                 </div>
               </div>

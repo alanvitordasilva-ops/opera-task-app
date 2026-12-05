@@ -20,12 +20,15 @@ interface ProjectModalProps {
   taskCount?: number;
 }
 
-const DEFAULT_NEW_COLUMNS: BoardColumn[] = [
-  { id: 'col-1', title: 'Backlog', color: '#64748b', order: 0 },
-  { id: 'col-2', title: 'Em Andamento', color: '#2563eb', order: 1 },
-  { id: 'col-3', title: 'Revisão', color: '#d97706', order: 2 },
-  { id: 'col-4', title: 'Concluído', color: '#059669', order: 3, isCompletedColumn: true },
-];
+const createDefaultNewColumns = (): BoardColumn[] => {
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+  return [
+    { id: `col-${stamp}-1`, title: 'Backlog', color: '#64748b', order: 0 },
+    { id: `col-${stamp}-2`, title: 'Em Andamento', color: '#2563eb', order: 1 },
+    { id: `col-${stamp}-3`, title: 'Revisão', color: '#d97706', order: 2 },
+    { id: `col-${stamp}-4`, title: 'Concluído', color: '#059669', order: 3, isCompletedColumn: true },
+  ];
+};
 
 export const ProjectModal: React.FC<ProjectModalProps> = ({
   isOpen,
@@ -42,10 +45,11 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'info' | 'columns' | 'members'>('info');
   const [name, setName] = useState('');
+  const [nameError, setNameError] = useState<string | null>(null);
   const [description, setDescription] = useState('');
   const [color, setColor] = useState(COLOR_PALETTE[0]);
   const [icon, setIcon] = useState<string>('code');
-  const [columns, setColumns] = useState<BoardColumn[]>(DEFAULT_NEW_COLUMNS);
+  const [columns, setColumns] = useState<BoardColumn[]>(() => createDefaultNewColumns());
   const [selectedMemberIds, setSelectedMemberIds] = useState<string[]>([]);
   const [columnAlert, setColumnAlert] = useState<string | null>(null);
   const [deleteConfirmState, setDeleteConfirmState] = useState<{
@@ -59,41 +63,76 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
   // Criação rápida de coluna
   const [newColTitle, setNewColTitle] = useState('');
   const [newColColor, setNewColColor] = useState(COLOR_PALETTE[1]);
+  const initializedKeyRef = React.useRef<string | null>(null);
+  const nameInputRef = React.useRef<HTMLInputElement | null>(null);
 
+  // Inicializa o formulário apenas ao abrir o modal ou trocar de projeto em edição (jamais zera ao receber sync em background de workspaceMembers)
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      initializedKeyRef.current = null;
+      setNameError(null);
+      return;
+    }
+    const initKey = `${projectToEdit?.id || 'new'}::${workspaceId}`;
+    if (initializedKeyRef.current === initKey) return;
+    initializedKeyRef.current = initKey;
+
     if (projectToEdit) {
       setName(projectToEdit.name);
       setDescription(projectToEdit.description || '');
       setColor(projectToEdit.color);
       setIcon(projectToEdit.icon);
-      setColumns(projectToEdit.columns || DEFAULT_NEW_COLUMNS);
+      setColumns(
+        Array.isArray(projectToEdit.columns) && projectToEdit.columns.length > 0
+          ? projectToEdit.columns
+          : createDefaultNewColumns()
+      );
       setSelectedMemberIds(projectToEdit.memberIds || workspaceMembers.map((m) => m.id));
     } else {
       setName('');
       setDescription('');
       setColor(COLOR_PALETTE[0]);
       setIcon('code');
-      setColumns(DEFAULT_NEW_COLUMNS);
+      setColumns(createDefaultNewColumns());
       setSelectedMemberIds(workspaceMembers.map((m) => m.id));
     }
+    setNewColTitle('');
+    setNameError(null);
     setActiveTab('info');
-  }, [projectToEdit, isOpen, workspaceMembers]);
+  }, [projectToEdit, isOpen, workspaceId]);
 
   if (!isOpen) return null;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setActiveTab('info');
+      setNameError('Informe o nome do projeto/quadro para salvar.');
+      requestAnimationFrame(() => nameInputRef.current?.focus());
+      return;
+    }
+
+    // Se o usuário digitou o nome de uma nova coluna e clicou direto em Criar/Salvar, inclui a coluna automaticamente
+    let finalColumns = columns;
+    if (newColTitle.trim()) {
+      const pendingCol: BoardColumn = {
+        id: `col-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        title: newColTitle.trim(),
+        color: newColColor,
+        order: columns.length,
+      };
+      finalColumns = [...columns, pendingCol];
+    }
 
     onSaveProject({
       ...(projectToEdit ? { id: projectToEdit.id } : {}),
       workspaceId,
-      name: name.trim(),
+      name: trimmedName,
       description: description.trim(),
       color,
       icon,
-      columns,
+      columns: finalColumns,
       memberIds: selectedMemberIds,
     });
     onClose();
@@ -102,7 +141,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
   const handleAddColumn = () => {
     if (!newColTitle.trim()) return;
     const newCol: BoardColumn = {
-      id: `col-${Date.now()}`,
+      id: `col-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       title: newColTitle.trim(),
       color: newColColor,
       order: columns.length,
@@ -217,14 +256,26 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                   Nome do Projeto *
                 </label>
                 <input
+                  ref={nameInputRef}
                   type="text"
-                  required
                   autoFocus
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    if (nameError) setNameError(null);
+                  }}
                   placeholder="Ex: Plataforma SaaS, Design System, Marketing..."
-                  className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-slate-900 dark:text-slate-100 text-sm focus:ring-2 focus:ring-blue-500"
+                  className={`w-full px-4 py-2.5 rounded-xl border bg-slate-50 dark:bg-slate-800/60 text-slate-900 dark:text-slate-100 text-sm focus:ring-2 ${
+                    nameError
+                      ? 'border-red-400 focus:ring-red-500'
+                      : 'border-slate-200 dark:border-slate-700 focus:ring-blue-500'
+                  }`}
                 />
+                {nameError && (
+                  <p className="mt-1.5 text-xs font-semibold text-red-600 dark:text-red-400">
+                    {nameError}
+                  </p>
+                )}
               </div>
 
               <div>
@@ -449,6 +500,12 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                     type="text"
                     value={newColTitle}
                     onChange={(e) => setNewColTitle(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddColumn();
+                      }
+                    }}
                     placeholder="Nome da coluna (ex: Testes, QA, Ideias)"
                     className="flex-1 px-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 min-w-[140px]"
                   />

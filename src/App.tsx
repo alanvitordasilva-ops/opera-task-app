@@ -427,18 +427,7 @@ export default function App() {
   } | null>(null);
 
   const handleOpenCreateBoard = () => {
-    const check = StorageService.validateWorkspaceLimit(currentWorkspace.id, 'create_board');
-    if (!check.allowed) {
-      setPlanLimitState({
-        isOpen: true,
-        limitType: 'create_board',
-        currentCount: check.currentCount,
-        maxLimit: check.maxLimit,
-        planName: check.planName,
-        customMessage: check.reason,
-      });
-      return;
-    }
+    // Sem limite de quantidade de quadros ou cards por workspace
     setProjectToEdit(null);
     setIsProjectModalOpen(true);
   };
@@ -542,7 +531,23 @@ export default function App() {
             isMastNow ? undefined : currentWorkspaceRef.current?.id
           );
           if (cloudProj.success && cloudProj.projects.length > 0) {
-            setProjects(cloudProj.projects);
+            const deletedProjSet = new Set(getDeletedProjectIds());
+            const deletedWsSet = new Set(getDeletedWorkspaceIds());
+            setProjects((prev) => {
+              const map = new Map<string, Project>();
+              prev.forEach((p) => {
+                if (p?.id && !deletedProjSet.has(p.id) && !deletedWsSet.has(p.workspaceId)) {
+                  map.set(p.id, p);
+                }
+              });
+              cloudProj.projects.forEach((cp) => {
+                if (cp?.id && !deletedProjSet.has(cp.id) && !deletedWsSet.has(cp.workspaceId)) {
+                  const existing = map.get(cp.id);
+                  map.set(cp.id, existing ? { ...existing, ...cp } : cp);
+                }
+              });
+              return Array.from(map.values());
+            });
             restoredFromCloud = true;
           }
         } catch (e) {
@@ -643,8 +648,27 @@ export default function App() {
     if (wsId && SupabaseService.isConfigured()) {
       StorageService.fetchProjectsCloud(wsId).then((res) => {
         if (res.success && Array.isArray(res.projects) && res.projects.length > 0) {
-          remoteSyncSkipRef.current.projects = true;
-          setProjects(StorageService.getProjects());
+          const deletedProjSet = new Set(getDeletedProjectIds());
+          const deletedWsSet = new Set(getDeletedWorkspaceIds());
+          const storedAll = StorageService.getProjects();
+          setProjects((prev) => {
+            const map = new Map<string, Project>();
+            prev.forEach((p) => {
+              if (p?.id && !deletedProjSet.has(p.id) && !deletedWsSet.has(p.workspaceId)) {
+                map.set(p.id, p);
+              }
+            });
+            storedAll.forEach((sp) => {
+              if (sp?.id && !deletedProjSet.has(sp.id) && !deletedWsSet.has(sp.workspaceId)) {
+                const existing = map.get(sp.id);
+                map.set(sp.id, existing ? { ...existing, ...sp } : sp);
+              }
+            });
+            const next = Array.from(map.values());
+            if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
+            remoteSyncSkipRef.current.projects = true;
+            return next;
+          });
         }
       });
       StorageService.fetchTasksCloud(wsId, activeBoardId || undefined).then((res) => {
@@ -822,18 +846,39 @@ export default function App() {
       }
     });
 
-    // Sincronização de Projetos e Quadros/Colunas (renomeação, cor, ordem, arquivamento, exclusão)
-    const unsubProjects = RealtimeService.subscribe('projects', (incomingProjects: Project[]) => {
+    // Sincronização de Projetos e Quadros/Colunas (mesclagem não-destrutiva para jamais apagar quadros recém-criados)
+    const unsubProjects = RealtimeService.subscribe('projects', (incomingProjects: Project[], meta) => {
       if (Array.isArray(incomingProjects)) {
+        const action = String(meta?.action || '');
+        const isDestructiveProjectSync =
+          (action.includes('delete') && !action.includes('column')) ||
+          action.includes('reset') ||
+          action.includes('replace');
         const deletedProjIds = new Set(getDeletedProjectIds());
         const deletedWsIds = new Set(getDeletedWorkspaceIds());
         const sanitized = incomingProjects.filter(
           (p) => p && p.id && !deletedProjIds.has(p.id) && !deletedWsIds.has(p.workspaceId)
         );
         setProjects((prev) => {
-          if (JSON.stringify(prev) === JSON.stringify(sanitized)) return prev;
+          let next: Project[];
+          if (isDestructiveProjectSync) {
+            next = sanitized;
+          } else {
+            const map = new Map<string, Project>();
+            prev.forEach((p) => {
+              if (p?.id && !deletedProjIds.has(p.id) && !deletedWsIds.has(p.workspaceId)) {
+                map.set(p.id, p);
+              }
+            });
+            sanitized.forEach((sp) => {
+              const existing = map.get(sp.id);
+              map.set(sp.id, existing ? { ...existing, ...sp } : sp);
+            });
+            next = Array.from(map.values());
+          }
+          if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
           remoteSyncSkipRef.current.projects = true;
-          return sanitized;
+          return next;
         });
       }
     });
@@ -3305,27 +3350,62 @@ export default function App() {
         { workspaceId: existingProj?.workspaceId || currentWorkspace.id }
       );
     } else {
+      const targetWorkspaceId = projectData.workspaceId || currentWorkspace.id;
+      const targetWorkspace =
+        workspaces.find((w) => w.id === targetWorkspaceId) || currentWorkspace;
+      const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const nowIso = new Date().toISOString();
       const newProj: Project = {
-        id: `proj-${Date.now()}`,
-        workspaceId: currentWorkspace.id,
-        name: projectData.name || 'Novo Projeto',
-        description: projectData.description || '',
+        id: `proj-${stamp}`,
+        tenantId:
+          targetWorkspace?.tenantId ||
+          targetWorkspace?.companyId ||
+          currentUser.tenantId ||
+          currentUser.companyId ||
+          undefined,
+        workspaceId: targetWorkspaceId,
+        name: (projectData.name || '').trim() || 'Novo Projeto',
+        description: (projectData.description || '').trim(),
         color: projectData.color || '#2563eb',
         icon: projectData.icon || 'code',
-        columns: projectData.columns || [
-          { id: 'col-1', title: 'Backlog', color: '#64748b', order: 0 },
-          { id: 'col-2', title: 'Em Andamento', color: '#2563eb', order: 1 },
-          { id: 'col-3', title: 'Concluído', color: '#059669', order: 2, isCompletedColumn: true },
-        ],
-        memberIds: projectData.memberIds || workspaceMembers.map((m) => m.id),
+        columns:
+          Array.isArray(projectData.columns) && projectData.columns.length > 0
+            ? projectData.columns
+            : [
+                { id: `col-${stamp}-1`, title: 'Backlog', color: '#64748b', order: 0 },
+                { id: `col-${stamp}-2`, title: 'Em Andamento', color: '#2563eb', order: 1 },
+                { id: `col-${stamp}-3`, title: 'Concluído', color: '#059669', order: 2, isCompletedColumn: true },
+              ],
+        memberIds:
+          Array.isArray(projectData.memberIds) && projectData.memberIds.length > 0
+            ? projectData.memberIds
+            : workspaceMembers.map((m) => m.id),
         isArchived: false,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
-      setProjects((prev) => [...prev, newProj]);
+
+      // Persiste no localStorage/IndexedDB/servidor ANTES de trocar selectedProjectId (evita corrida com fetchProjectsCloud)
+      StorageService.createProjectAsync(newProj).then((res) => {
+        if (!res.success && res.error) {
+          showToast({
+            type: 'error',
+            message: `Quadro "${newProj.name}" salvo localmente, mas houve falha na nuvem: ${res.error}`,
+          });
+        }
+      });
+
+      setProjects((prev) => [...prev.filter((p) => p.id !== newProj.id), newProj]);
       setSelectedProjectId(newProj.id);
-      StorageService.createProjectAsync(newProj);
+      if (viewMode !== 'kanban' && viewMode !== 'list') {
+        handleViewModeChange('kanban');
+      }
       recordActivity(`criou o novo projeto "${newProj.name}"`, undefined, newProj.id, undefined, {
         workspaceId: newProj.workspaceId,
+      });
+      showToast({
+        type: 'success',
+        message: `Quadro "${newProj.name}" criado e salvo com sucesso!`,
       });
     }
   };
@@ -3766,19 +3846,7 @@ export default function App() {
   const handleDuplicateProject = (projectId: string, includeCards: boolean) => {
     const origProj = projects.find((p) => p.id === projectId);
     if (!origProj) return;
-
-    const check = StorageService.validateWorkspaceLimit(origProj.workspaceId, 'create_board');
-    if (!check.allowed) {
-      setPlanLimitState({
-        isOpen: true,
-        limitType: 'create_board',
-        currentCount: check.currentCount,
-        maxLimit: check.maxLimit,
-        planName: check.planName,
-        customMessage: check.reason,
-      });
-      return;
-    }
+    // Sem limite de quantidade de quadros ou cards por workspace
 
     const nowIso = new Date().toISOString();
     const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;

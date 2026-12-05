@@ -330,7 +330,7 @@ export const BillingPlansModal: React.FC<BillingPlansModalProps> = ({
                           {plan.maxUsers >= 9999 ? 'Usuários Ilimitados' : `Até ${plan.maxUsers} usuários`}
                         </div>
                         <div className="text-[10px] text-slate-400 dark:text-slate-500">
-                          {plan.maxBoards >= 9999 ? 'Quadros Ilimitados' : `Até ${plan.maxBoards} quadros`}
+                          Quadros e cards ilimitados
                         </div>
                       </div>
                     </div>

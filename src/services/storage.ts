@@ -1718,26 +1718,92 @@ export const StorageService = {
   },
 
   /**
-   * Criar Projeto / Quadro com persistência imediata local, no servidor e no Supabase
+   * Criar Projeto / Quadro com persistência imediata local, no servidor (delta compacto keepalive)
+   * e no Supabase (com auto-recuperação de FK do workspace pai e tenant_id).
    */
   async createProjectAsync(project: Project): Promise<{ success: boolean; project: Project; error?: string }> {
     clearProjectDeleted(project.id);
-    const current = this.getProjects();
-    const nextList = [...current.filter((p) => p.id !== project.id), project];
-    this.saveProjects(nextList, true, { action: 'create_project', targetId: project.id, skipCloudPush: true });
 
+    const parentWorkspace = this.getWorkspaces().find((w) => w.id === project.workspaceId);
+    const enrichedProject: Project = {
+      ...project,
+      tenantId:
+        project.tenantId ||
+        parentWorkspace?.tenantId ||
+        parentWorkspace?.companyId ||
+        undefined,
+      createdAt: project.createdAt || new Date().toISOString(),
+      updatedAt: project.updatedAt || new Date().toISOString(),
+    };
+
+    // 1. Gravação local síncrona imediata + IndexedDB (sobrevive a refresh instantâneo)
+    const current = this.getProjects();
+    const nextList = [...current.filter((p) => p.id !== enrichedProject.id), enrichedProject];
+    localStorage.setItem(STORAGE_KEYS.PROJECTS, JSON.stringify(nextList));
+    writeIndexedDB(STORAGE_KEYS.PROJECTS, nextList).catch(() => {});
+
+    // 2. Broadcast em tempo real para outras abas / dispositivos
+    RealtimeService.broadcast('projects', nextList, {
+      action: 'create_project',
+      targetId: enrichedProject.id,
+      userName: enrichedProject.name,
+    });
+
+    // 3. Persistência delta compacta no servidor central (/api/sync/state) com keepalive garantido
+    if (typeof window !== 'undefined' && isServerApiAvailable()) {
+      const deltaPayload = JSON.stringify({
+        projects: [enrichedProject],
+        clientId: RealtimeService.getClientId(),
+        action: 'create_project',
+      });
+      fetch('/api/sync/state', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: deltaPayload,
+        keepalive: deltaPayload.length < 60000,
+      })
+        .then(async (res) => {
+          if (res.status === 404) {
+            setServerApiAvailable(false);
+            return;
+          }
+          if (res.ok) {
+            const json = await res.json().catch(() => null);
+            if (json?.version) RealtimeService.updateKnownServerVersion(Number(json.version));
+          }
+        })
+        .catch(() => {});
+    }
+
+    // 4. Persistência direta no Supabase com auto-recuperação de FK do workspace pai
     if (SupabaseService.isConfigured()) {
+      emitSaveStatus({ state: 'saving' });
       try {
-        const cloudRes = await SupabaseService.createProject(project);
-        if (cloudRes.success && cloudRes.project) {
-          return { success: true, project: cloudRes.project };
+        const cloudRes = await SupabaseService.createProject(enrichedProject, parentWorkspace);
+        if (cloudRes.success) {
+          const savedProject = cloudRes.project || enrichedProject;
+          const latest = this.getProjects();
+          const merged = [...latest.filter((p) => p.id !== savedProject.id), savedProject];
+          localStorage.setItem(STORAGE_KEYS.PROJECTS, JSON.stringify(merged));
+          writeIndexedDB(STORAGE_KEYS.PROJECTS, merged).catch(() => {});
+          emitSaveStatus({ state: 'saved', lastSavedAt: new Date().toISOString() });
+          return { success: true, project: savedProject };
         }
+        const errMsg = cloudRes.error || 'Falha ao gravar o quadro no banco de dados.';
+        console.warn('[StorageService] Falha ao criar projeto no Supabase:', errMsg);
+        emitSaveStatus({ state: 'error', errorMessage: errMsg });
+        return { success: false, project: enrichedProject, error: errMsg };
       } catch (e: any) {
+        const errMsg = e?.message || 'Erro inesperado ao salvar quadro no Supabase.';
         console.warn('[StorageService] Falha ao criar projeto no Supabase:', e);
+        emitSaveStatus({ state: 'error', errorMessage: errMsg });
+        return { success: false, project: enrichedProject, error: errMsg };
       }
     }
 
-    return { success: true, project };
+    emitSaveStatus({ state: 'saved', lastSavedAt: new Date().toISOString() });
+    return { success: true, project: enrichedProject };
   },
 
   /**
@@ -1798,11 +1864,12 @@ export const StorageService = {
       }).catch(() => {});
     }
 
-    // 4. Persistência sequencial no Supabase: primeiro o projeto pai, depois os cards em lote
+    // 4. Persistência sequencial no Supabase: primeiro o projeto pai (com workspace pai), depois os cards em lote
     if (SupabaseService.isConfigured()) {
       emitSaveStatus({ state: 'saving' });
       try {
-        await SupabaseService.createProject(newProj);
+        const parentWorkspace = this.getWorkspaces().find((w) => w.id === newProj.workspaceId);
+        await SupabaseService.createProject(newProj, parentWorkspace);
         if (clonedTasks.length > 0) {
           const batchRes = await SupabaseService.createTasksBatch(clonedTasks, newProj);
           if (batchRes.success && batchRes.tasks.length > 0) {
@@ -1956,7 +2023,10 @@ export const StorageService = {
 
     if (SupabaseService.isConfigured()) {
       try {
-        await SupabaseService.updateProject(projectId, minimalUpdates, updatedProject);
+        const parentWorkspace = updatedProject
+          ? this.getWorkspaces().find((w) => w.id === updatedProject.workspaceId)
+          : undefined;
+        await SupabaseService.updateProject(projectId, minimalUpdates, updatedProject, parentWorkspace);
       } catch (e: any) {
         console.warn('[StorageService] Falha ao atualizar projeto no Supabase:', e);
       }
@@ -3064,23 +3134,11 @@ export const StorageService = {
       const projects = this.getProjects();
       const workspaceProjects = projects.filter((p) => p.workspaceId === workspaceId && !p.isArchived);
       const currentCount = workspaceProjects.length;
-      const maxLimit = plan.maxBoards ?? 3;
-
-      if (currentCount >= maxLimit) {
-        return {
-          allowed: false,
-          reason: `Limite de quadros atingido: O plano ${plan.name} permite até ${maxLimit} quadros ativos por workspace. Você já possui ${currentCount}. Faça upgrade do seu plano para criar mais quadros.`,
-          currentCount,
-          maxLimit,
-          planName: plan.name,
-          planId: String(plan.id),
-        };
-      }
-
+      // Quadros e cards são ilimitados em todos os workspaces
       return {
         allowed: true,
         currentCount,
-        maxLimit,
+        maxLimit: 999999,
         planName: plan.name,
         planId: String(plan.id),
       };
@@ -3423,10 +3481,12 @@ export const StorageService = {
     const nextList = [task, ...current.filter((t) => t.id !== task.id)];
     this.saveTasks(nextList, true, { action: 'create_task', targetId: task.id, skipCloudPush: true });
 
-    // 2. Persiste diretamente no Supabase se configurado
+    // 2. Persiste diretamente no Supabase se configurado (com auto-recuperação de FK do quadro pai)
     if (SupabaseService.isConfigured()) {
       try {
-        const cloudRes = await SupabaseService.createTask(task);
+        const fallbackProject = this.getProjects().find((p) => p.id === task.projectId);
+        const fallbackWorkspace = this.getWorkspaces().find((w) => w.id === task.workspaceId);
+        const cloudRes = await SupabaseService.createTask(task, fallbackProject, fallbackWorkspace);
         if (cloudRes.success && cloudRes.task) {
           // Re-lê a lista MAIS RECENTE do storage após await para jamais perder outros cards adicionados concorrentemente
           const latest = this.getTasks();
@@ -4114,11 +4174,13 @@ export const StorageService = {
 
   loadSampleBoard(workspaceId: string, currentUserId: string): { project: Project; tasks: Task[] } {
     const { project, tasks } = createSampleBoardData(workspaceId, currentUserId);
-    const existingProjects = this.getProjects();
-    const existingTasks = this.getTasks();
-    this.saveProjects([...existingProjects, project], true);
-    this.saveTasks([...existingTasks, ...tasks], true);
-    return { project, tasks };
+    const parentWorkspace = this.getWorkspaces().find((w) => w.id === workspaceId);
+    const enrichedProject: Project = {
+      ...project,
+      tenantId: parentWorkspace?.tenantId || parentWorkspace?.companyId || undefined,
+    };
+    this.duplicateProjectWithTasksAsync(enrichedProject, tasks).catch(() => {});
+    return { project: enrichedProject, tasks };
   },
 
   // ==========================================

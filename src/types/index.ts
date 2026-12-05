@@ -114,10 +114,10 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
     stripeMonthlyPriceId: '',
     stripeAnnualPriceId: '',
     maxUsers: 3,
-    maxBoards: 1,
+    maxBoards: 999999,
     features: [
       'Até 3 membros na equipe',
-      '1 quadro (board) operacional',
+      'Quadros e cards ilimitados',
       'Visualização Kanban e Lista',
       'Cards com checklists e anexos básicos',
       'Fichas de requisição essenciais',
@@ -147,10 +147,10 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
     stripeMonthlyPriceId: '',
     stripeAnnualPriceId: '',
     maxUsers: 8,
-    maxBoards: 3,
+    maxBoards: 999999,
     features: [
       'Até 8 membros na equipe',
-      'Até 3 quadros (boards) operacionais',
+      'Quadros e cards ilimitados',
       'Fichas de requisição padrão',
       'Filtros avançados e tags personalizadas',
       'Histórico de atividades recentes',
@@ -181,10 +181,10 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
     stripeMonthlyPriceId: '',
     stripeAnnualPriceId: '',
     maxUsers: 20,
-    maxBoards: 8,
+    maxBoards: 999999,
     features: [
       'Até 20 membros na equipe',
-      'Até 8 quadros (boards) simultâneos',
+      'Quadros e cards ilimitados',
       'Fichas de requisição completas com cálculo de custos',
       'Relatórios de produtividade e métricas avançadas',
       'Anexos de mídias e fotos ilimitados',
@@ -215,10 +215,10 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
     stripeMonthlyPriceId: '',
     stripeAnnualPriceId: '',
     maxUsers: 50,
-    maxBoards: 25,
+    maxBoards: 999999,
     features: [
       'Até 50 membros na equipe',
-      'Até 25 quadros (boards) de projetos',
+      'Quadros e cards ilimitados',
       'Automações e gatilhos de produção',
       'Dashboard macro com BI e indicadores operacionais',
       'Registro de auditoria e conformidade',
@@ -273,7 +273,7 @@ export const PLAN_CONFIGS: Record<string, PlanConfig> = {
     description: 'Acesso essencial para conhecer e testar a plataforma',
     priceMonthly: 0,
     maxUsers: 3,
-    maxBoards: 1,
+    maxBoards: 999999,
     features: DEFAULT_SUBSCRIPTION_PLANS[0].features,
   },
   trial: {
@@ -283,7 +283,7 @@ export const PLAN_CONFIGS: Record<string, PlanConfig> = {
     description: 'Acesso essencial para conhecer e testar a plataforma',
     priceMonthly: 0,
     maxUsers: 3,
-    maxBoards: 1,
+    maxBoards: 999999,
     features: DEFAULT_SUBSCRIPTION_PLANS[0].features,
   },
   basico: {
@@ -293,7 +293,7 @@ export const PLAN_CONFIGS: Record<string, PlanConfig> = {
     description: 'Estruturação ideal para pequenas equipes',
     priceMonthly: 97,
     maxUsers: 8,
-    maxBoards: 3,
+    maxBoards: 999999,
     features: DEFAULT_SUBSCRIPTION_PLANS[1].features,
   },
   starter: {
@@ -303,7 +303,7 @@ export const PLAN_CONFIGS: Record<string, PlanConfig> = {
     description: 'Estruturação ideal para pequenas equipes',
     priceMonthly: 97,
     maxUsers: 8,
-    maxBoards: 3,
+    maxBoards: 999999,
     features: DEFAULT_SUBSCRIPTION_PLANS[1].features,
   },
   intermediario: {
@@ -314,7 +314,7 @@ export const PLAN_CONFIGS: Record<string, PlanConfig> = {
     description: 'Controle completo de produção para empresas em expansão',
     priceMonthly: 197,
     maxUsers: 20,
-    maxBoards: 8,
+    maxBoards: 999999,
     features: DEFAULT_SUBSCRIPTION_PLANS[2].features,
   },
   profissional: {
@@ -324,7 +324,7 @@ export const PLAN_CONFIGS: Record<string, PlanConfig> = {
     description: 'Escala corporativa com automações e suporte VIP',
     priceMonthly: 347,
     maxUsers: 50,
-    maxBoards: 25,
+    maxBoards: 999999,
     features: DEFAULT_SUBSCRIPTION_PLANS[3].features,
   },
   pro: {
@@ -334,7 +334,7 @@ export const PLAN_CONFIGS: Record<string, PlanConfig> = {
     description: 'Escala corporativa com automações e suporte VIP',
     priceMonthly: 347,
     maxUsers: 50,
-    maxBoards: 25,
+    maxBoards: 999999,
     features: DEFAULT_SUBSCRIPTION_PLANS[3].features,
   },
   enterprise: {
@@ -344,7 +344,7 @@ export const PLAN_CONFIGS: Record<string, PlanConfig> = {
     description: 'Escala corporativa com automações e suporte VIP',
     priceMonthly: 347,
     maxUsers: 50,
-    maxBoards: 25,
+    maxBoards: 999999,
     features: DEFAULT_SUBSCRIPTION_PLANS[3].features,
   },
 };

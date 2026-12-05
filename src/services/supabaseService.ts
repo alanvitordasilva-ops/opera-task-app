@@ -701,39 +701,71 @@ export class SupabaseService {
     }
 
     try {
-      let query = client.from('projects').select('*').order('created_at', { ascending: true });
-      if (params?.workspaceId) {
-        query = query.eq('workspace_id', params.workspaceId);
-      } else if (!params?.isSuperAdmin) {
-        const targetTenant = params?.tenantId || params?.companyId;
-        if (targetTenant) {
-          query = query.or(`tenant_id.eq.${targetTenant},workspace_id.eq.${targetTenant}`);
+      const pageSize = 1000;
+      const fetchAllPages = async (
+        buildQuery: () => any
+      ): Promise<{ rows: any[]; error: any }> => {
+        const allRows: any[] = [];
+        for (let page = 0; page < 50; page++) {
+          const from = page * pageSize;
+          const to = from + pageSize - 1;
+          const { data, error } = await buildQuery().range(from, to);
+          if (error) {
+            return { rows: allRows, error };
+          }
+          if (!Array.isArray(data) || data.length === 0) break;
+          allRows.push(...data);
+          if (data.length < pageSize) break;
         }
-      }
+        return { rows: allRows, error: null };
+      };
 
-      let { data: pRows, error: pErr } = await query;
+      const buildPrimaryQuery = () => {
+        let query = client.from('projects').select('*').order('created_at', { ascending: true });
+        if (params?.workspaceId) {
+          query = query.eq('workspace_id', params.workspaceId);
+        } else if (!params?.isSuperAdmin) {
+          const targetTenant = params?.tenantId || params?.companyId;
+          if (targetTenant) {
+            query = query.or(`tenant_id.eq.${targetTenant},workspace_id.eq.${targetTenant}`);
+          }
+        }
+        return query;
+      };
 
-      // Fallback: se buscou filtrado por workspaceId e retornou vazio, tenta sem filtro para recuperar quadros
-      if ((!pRows || pRows.length === 0) && params?.workspaceId) {
+      let { rows: pRows, error: pErr } = await fetchAllPages(buildPrimaryQuery);
+
+      // Fallback: se buscou filtrado por workspaceId ou tenantId e retornou vazio ou falhou por coluna tenant_id ausente, busca sem filtro e filtra em memória
+      if (pRows.length === 0 && (params?.workspaceId || params?.tenantId || params?.companyId)) {
         try {
-          const fallbackQuery = await client.from('projects').select('*').order('created_at', { ascending: true });
-          if (fallbackQuery.data && fallbackQuery.data.length > 0) {
-            const matched = fallbackQuery.data.filter((r: any) => r.workspace_id === params.workspaceId);
-            if (matched.length > 0) {
-              pRows = matched;
+          const fallbackRes = await fetchAllPages(() =>
+            client.from('projects').select('*').order('created_at', { ascending: true })
+          );
+          if (fallbackRes.rows.length > 0) {
+            if (params?.workspaceId) {
+              pRows = fallbackRes.rows.filter((r: any) => String(r.workspace_id || '') === String(params.workspaceId));
+            } else {
+              const targetTenant = String(params?.tenantId || params?.companyId || '');
+              pRows = fallbackRes.rows.filter(
+                (r: any) =>
+                  String(r.tenant_id || '') === targetTenant ||
+                  String(r.company_id || '') === targetTenant ||
+                  String(r.workspace_id || '') === targetTenant
+              );
             }
+            if (pRows.length > 0) pErr = null;
           }
         } catch {}
       }
 
-      if (pErr && (!pRows || pRows.length === 0)) {
+      if (pErr && pRows.length === 0) {
         if (!pErr.message?.includes('does not exist')) {
           console.warn('[SupabaseService] Erro ao buscar projetos:', pErr);
         }
         return { success: false, projects: [], error: pErr.message };
       }
 
-      const projects: Project[] = (pRows || []).map((row: any) => this.mapRowToProject(row));
+      const projects: Project[] = pRows.map((row: any) => this.mapRowToProject(row));
 
       return { success: true, projects };
     } catch (err: any) {
@@ -767,6 +799,7 @@ export class SupabaseService {
     const parsedMembers = parseJsonArray(row?.member_ids);
     return {
       id: String(row?.id || ''),
+      tenantId: row?.tenant_id || row?.company_id || undefined,
       workspaceId: String(row?.workspace_id || ''),
       name: row?.name || 'Quadro Principal',
       description: row?.description || '',
@@ -835,13 +868,22 @@ export class SupabaseService {
     }
   }
 
-  static async createProject(project: Project): Promise<{ success: boolean; project?: Project; error?: string }> {
+  static async createProject(
+    project: Project,
+    fallbackWorkspace?: Workspace
+  ): Promise<{ success: boolean; project?: Project; error?: string }> {
     const client = this.getClient();
     if (!client) {
       return { success: false, error: 'Supabase não conectado' };
     }
 
     try {
+      const resolvedTenantId =
+        project.tenantId ||
+        fallbackWorkspace?.tenantId ||
+        fallbackWorkspace?.companyId ||
+        undefined;
+
       const payload: Record<string, any> = {
         id: project.id,
         workspace_id: project.workspaceId,
@@ -853,32 +895,62 @@ export class SupabaseService {
         member_ids: Array.isArray(project.memberIds) ? project.memberIds : [],
         is_archived: Boolean(project.isArchived),
         created_at: project.createdAt || new Date().toISOString(),
+        ...(resolvedTenantId ? { tenant_id: resolvedTenantId, company_id: resolvedTenantId } : {}),
       };
 
-      let currentPayload = { ...payload };
-      let lastError: any = null;
-      for (let attempt = 0; attempt < 6; attempt++) {
-        const { error } = await client.from('projects').upsert(currentPayload);
-        if (!error) {
-          return { success: true, project };
+      const attemptUpsert = async (initialPayload: Record<string, any>) => {
+        let currentPayload = { ...initialPayload };
+        let lastError: any = null;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const { error } = await client.from('projects').upsert(currentPayload);
+          if (!error) {
+            return { ok: true, error: null, payload: currentPayload };
+          }
+          lastError = error;
+          if (error.message?.includes('does not exist') && !this.extractUnknownColumn(error)) {
+            return { ok: true, error: null, payload: currentPayload };
+          }
+          const badCol = this.extractUnknownColumn(error);
+          if (badCol && badCol in currentPayload) {
+            delete currentPayload[badCol];
+            continue;
+          }
+          break;
         }
-        lastError = error;
-        if (error.message?.includes('does not exist') && !this.extractUnknownColumn(error)) {
-          return { success: true, project };
-        }
-        const badCol = this.extractUnknownColumn(error);
-        if (badCol && badCol in currentPayload) {
-          delete currentPayload[badCol];
-          continue;
-        }
-        break;
+        return { ok: false, error: lastError, payload: currentPayload };
+      };
+
+      let result = await attemptUpsert(payload);
+
+      // Auto-recuperação de Foreign Key (23503): se o workspace pai ainda não existe em public.workspaces, cria o workspace primeiro e reenvia o quadro
+      if (
+        !result.ok &&
+        result.error &&
+        (result.error.code === '23503' ||
+          String(result.error.message || '').toLowerCase().includes('foreign key'))
+      ) {
+        const wsToEnsure: Workspace = fallbackWorkspace || {
+          id: project.workspaceId,
+          name: 'Workspace',
+          slug: `workspace-${String(project.workspaceId || 'ws').slice(-6)}`,
+          logoColor: '#173653',
+          ownerId: (project.memberIds && project.memberIds[0]) || 'user-1',
+          members: [],
+          createdAt: project.createdAt || new Date().toISOString(),
+          ...(resolvedTenantId ? { tenantId: resolvedTenantId, companyId: resolvedTenantId } : {}),
+        };
+        await this.createWorkspace(wsToEnsure).catch(() => {});
+        result = await attemptUpsert(result.payload);
       }
 
-      if (lastError) {
-        console.warn('[SupabaseService] Erro ao gravar projeto:', lastError);
-        return { success: false, error: lastError.message };
+      if (!result.ok && result.error) {
+        console.warn('[SupabaseService] Erro ao gravar projeto:', result.error);
+        return { success: false, error: result.error.message };
       }
-      return { success: true, project };
+      return {
+        success: true,
+        project: resolvedTenantId ? { ...project, tenantId: resolvedTenantId } : project,
+      };
     } catch (e: any) {
       return { success: false, error: e.message };
     }
@@ -887,7 +959,8 @@ export class SupabaseService {
   static async updateProject(
     projectId: string,
     updates: Partial<Project>,
-    fallbackFullProject?: Project
+    fallbackFullProject?: Project,
+    fallbackWorkspace?: Workspace
   ): Promise<{ success: boolean; error?: string }> {
     const client = this.getClient();
     if (!client) {
@@ -924,7 +997,7 @@ export class SupabaseService {
         if (!error) {
           // Se o projeto ainda não existia no Supabase (0 linhas afetadas), cria com o objeto completo
           if ((!data || data.length === 0) && fallbackFullProject) {
-            const created = await this.createProject(fallbackFullProject);
+            const created = await this.createProject(fallbackFullProject, fallbackWorkspace);
             return { success: created.success, error: created.error };
           }
           return { success: true };
@@ -941,7 +1014,7 @@ export class SupabaseService {
       if (lastError && !lastError.message?.includes('does not exist')) {
         console.warn('[SupabaseService] Erro ao atualizar projeto:', lastError);
         if (fallbackFullProject) {
-          const created = await this.createProject(fallbackFullProject);
+          const created = await this.createProject(fallbackFullProject, fallbackWorkspace);
           if (created.success) return { success: true };
         }
         return { success: false, error: lastError.message };
@@ -1373,21 +1446,31 @@ export class SupabaseService {
         }
       }
 
-      // 2. Projetos (com retry resiliente para colunas opcionais)
+      // 2. Projetos (com retry resiliente para colunas opcionais e inclusão de tenant_id)
       if (data.projects.length > 0) {
-        let projPayload: Record<string, any>[] = data.projects.map((p) => ({
-          id: p.id,
-          workspace_id: p.workspaceId,
-          name: p.name,
-          description: p.description || '',
-          color: p.color,
-          icon: p.icon,
-          columns: Array.isArray(p.columns) ? p.columns : [],
-          member_ids: Array.isArray(p.memberIds) ? p.memberIds : [],
-          is_archived: Boolean(p.isArchived),
-          created_at: p.createdAt,
-        }));
-        for (let attempt = 0; attempt < 6; attempt++) {
+        const wsTenantMap = new Map<string, string>();
+        data.workspaces.forEach((w) => {
+          const tid = w.tenantId || w.companyId;
+          if (w.id && tid) wsTenantMap.set(w.id, tid);
+        });
+
+        let projPayload: Record<string, any>[] = data.projects.map((p) => {
+          const tid = p.tenantId || wsTenantMap.get(p.workspaceId);
+          return {
+            id: p.id,
+            workspace_id: p.workspaceId,
+            name: p.name,
+            description: p.description || '',
+            color: p.color,
+            icon: p.icon,
+            columns: Array.isArray(p.columns) ? p.columns : [],
+            member_ids: Array.isArray(p.memberIds) ? p.memberIds : [],
+            is_archived: Boolean(p.isArchived),
+            created_at: p.createdAt,
+            ...(tid ? { tenant_id: tid, company_id: tid } : {}),
+          };
+        });
+        for (let attempt = 0; attempt < 8; attempt++) {
           const { error: pErr } = await client.from('projects').upsert(projPayload);
           if (!pErr) break;
           const badCol = this.extractUnknownColumn(pErr);
@@ -1615,41 +1698,48 @@ export class SupabaseService {
     }
 
     try {
-      // 1. Tenta buscar na tabela 'cards'
-      let query = client.from('cards').select('*');
-      if (workspaceId) {
-        query = query.eq('workspace_id', workspaceId);
-      }
-      if (projectId && projectId !== 'all') {
-        query = query.eq('project_id', projectId);
-      }
-      query = query.order('order_index', { ascending: true });
+      const pageSize = 1000;
+      const fetchAllTaskPages = async (
+        table: 'cards' | 'tasks',
+        useOrder: boolean
+      ): Promise<{ data: any[]; error: any }> => {
+        const allRows: any[] = [];
+        for (let page = 0; page < 50; page++) {
+          const from = page * pageSize;
+          const to = from + pageSize - 1;
+          let q = client.from(table).select('*');
+          if (workspaceId) q = q.eq('workspace_id', workspaceId);
+          if (projectId && projectId !== 'all') q = q.eq('project_id', projectId);
+          if (useOrder) q = q.order('order_index', { ascending: true });
+          const { data: pageData, error: pageErr } = await q.range(from, to);
+          if (pageErr) return { data: allRows, error: pageErr };
+          if (!Array.isArray(pageData) || pageData.length === 0) break;
+          allRows.push(...pageData);
+          if (pageData.length < pageSize) break;
+        }
+        return { data: allRows, error: null };
+      };
 
-      let { data, error } = await query;
+      // 1. Tenta buscar na tabela 'cards' sem limite de 1000 registros
+      let { data, error } = await fetchAllTaskPages('cards', true);
 
       // Se der erro em order_index, tenta sem ordenação específica
       if (error && error.message?.includes('order_index')) {
-        let retryQ = client.from('cards').select('*');
-        if (workspaceId) retryQ = retryQ.eq('workspace_id', workspaceId);
-        if (projectId && projectId !== 'all') retryQ = retryQ.eq('project_id', projectId);
-        const retryRes = await retryQ;
+        const retryRes = await fetchAllTaskPages('cards', false);
         data = retryRes.data;
         error = retryRes.error;
       }
 
       // Se a tabela 'cards' não existir ou der erro de tabela, tenta a tabela 'tasks'
       if (error && (error.code === '42P01' || error.message?.includes('does not exist'))) {
-        let taskQuery = client.from('tasks').select('*');
-        if (workspaceId) {
-          taskQuery = taskQuery.eq('workspace_id', workspaceId);
-        }
-        if (projectId && projectId !== 'all') {
-          taskQuery = taskQuery.eq('project_id', projectId);
-        }
-        taskQuery = taskQuery.order('order_index', { ascending: true });
-        const fallbackRes = await taskQuery;
+        const fallbackRes = await fetchAllTaskPages('tasks', true);
         data = fallbackRes.data;
         error = fallbackRes.error;
+        if (error && error.message?.includes('order_index')) {
+          const retryFallback = await fetchAllTaskPages('tasks', false);
+          data = retryFallback.data;
+          error = retryFallback.error;
+        }
       }
 
       if (error) {
@@ -1667,8 +1757,13 @@ export class SupabaseService {
 
   /**
    * Criar uma nova tarefa no Supabase (C do CRUD)
+   * Com auto-recuperação de FK (23503) caso o quadro pai ainda não tenha sido gravado no banco.
    */
-  static async createTask(task: Task): Promise<{ success: boolean; task?: Task; error?: string }> {
+  static async createTask(
+    task: Task,
+    fallbackProject?: Project,
+    fallbackWorkspace?: Workspace
+  ): Promise<{ success: boolean; task?: Task; error?: string }> {
     const client = this.getClient();
     if (!client) {
       return { success: false, error: 'Supabase não está configurado.' };
@@ -1679,6 +1774,18 @@ export class SupabaseService {
 
       // Upsert resiliente na tabela 'cards'
       let { data, error } = await this.safeUpsertCards('cards', [row], true);
+
+      // Auto-recuperação de FK (23503): garante que o projeto pai existe antes de reenviar o card
+      if (
+        error &&
+        fallbackProject &&
+        (error.code === '23503' || String(error.message || '').toLowerCase().includes('foreign key'))
+      ) {
+        await this.createProject(fallbackProject, fallbackWorkspace).catch(() => {});
+        const retryRes = await this.safeUpsertCards('cards', [row], true);
+        data = retryRes.data;
+        error = retryRes.error;
+      }
 
       // Fallback para 'tasks' se 'cards' não existir
       if (error && (error.code === '42P01' || error.message?.includes('does not exist'))) {
