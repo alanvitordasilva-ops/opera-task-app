@@ -467,10 +467,22 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     }
 
     if ('assigneeIds' in remoteChangedFields) {
+      const prevStr = JSON.stringify(prevBase.assigneeIds || []);
+      const localStr = JSON.stringify(assigneeIds || []);
+      const nextStr = JSON.stringify(taskToEdit.assigneeIds || []);
+      if (localStr !== prevStr && localStr !== nextStr) {
+        conflictedLabels.push(getTaskFieldLabel('assigneeIds'));
+      }
       setAssigneeIds(taskToEdit.assigneeIds || []);
     }
 
     if ('tags' in remoteChangedFields) {
+      const prevTagIds = JSON.stringify((prevBase.tags || []).map((t) => t.id));
+      const localTagIds = JSON.stringify(selectedTagIds || []);
+      const nextTagIds = JSON.stringify((taskToEdit.tags || []).map((t) => t.id));
+      if (localTagIds !== prevTagIds && localTagIds !== nextTagIds) {
+        conflictedLabels.push(getTaskFieldLabel('tags'));
+      }
       setSelectedTagIds(taskToEdit.tags?.map((t) => t.id) || []);
     }
 
@@ -483,14 +495,29 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     }
 
     if ('attachments' in remoteChangedFields) {
+      const prevAttStr = JSON.stringify(prevBase.attachments || []);
+      const localAttStr = JSON.stringify(attachments || []);
+      const nextAttStr = JSON.stringify(taskToEdit.attachments || []);
+      if (localAttStr !== prevAttStr && localAttStr !== nextAttStr) {
+        conflictedLabels.push(getTaskFieldLabel('attachments'));
+      }
       setAttachments(taskToEdit.attachments || []);
     }
 
     if ('frameColor' in remoteChangedFields) {
+      if (frameColor !== prevBase.frameColor && frameColor !== taskToEdit.frameColor) {
+        conflictedLabels.push(getTaskFieldLabel('frameColor'));
+      }
       setFrameColor(taskToEdit.frameColor);
     }
 
     if ('fichaTecnica' in remoteChangedFields) {
+      const prevFtStr = JSON.stringify(prevBase.fichaTecnica || null);
+      const localFtStr = JSON.stringify(fichaTecnica || null);
+      const nextFtStr = JSON.stringify(taskToEdit.fichaTecnica || null);
+      if (localFtStr !== prevFtStr && localFtStr !== nextFtStr) {
+        conflictedLabels.push(getTaskFieldLabel('fichaTecnica'));
+      }
       setFichaTecnica(taskToEdit.fichaTecnica || null);
     }
 
@@ -1093,10 +1120,21 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       mentions: mentionedUserIds,
     };
 
-    setComments((prev) => [...prev, newCom]);
+    const nextComments = [...comments, newCom];
+    setComments(nextComments);
 
-    if (taskToEdit && onAddComment) {
-      onAddComment(taskToEdit.id, newComment.trim(), mentionedUserIds);
+    if (taskToEdit) {
+      // Atualiza a referência base imediatamente para evitar corrida entre onAddComment e o auto-save parcial
+      if (baseTaskRef.current) {
+        baseTaskRef.current = {
+          ...baseTaskRef.current,
+          comments: nextComments,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      if (onAddComment) {
+        onAddComment(taskToEdit.id, newComment.trim(), mentionedUserIds);
+      }
     }
 
     setNewComment('');

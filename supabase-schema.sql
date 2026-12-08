@@ -744,6 +744,148 @@ BEGIN
     ON public.stock_withdrawal_records FOR ALL USING (true) WITH CHECK (true);
 END $$;
 
+-- ============================================================================
+-- CONTROLE DE VERSÃO, COLUNAS OPERACIONAIS E RPC ATÔMICA DE CHECKLIST
+-- ============================================================================
+ALTER TABLE public.workspaces ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+ALTER TABLE public.workspaces ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
+
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
+
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS frame_color TEXT;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS ficha_tecnica JSONB DEFAULT NULL;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS production_records JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS spreadsheet JSONB DEFAULT NULL;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS is_in_stock BOOLEAN DEFAULT FALSE;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS stocked_at TIMESTAMPTZ;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS stocked_by_user_id TEXT;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS stocked_by_user_name TEXT;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
+
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS frame_color TEXT;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS ficha_tecnica JSONB DEFAULT NULL;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS production_records JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS spreadsheet JSONB DEFAULT NULL;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS is_in_stock BOOLEAN DEFAULT FALSE;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS stocked_at TIMESTAMPTZ;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS stocked_by_user_id TEXT;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS stocked_by_user_name TEXT;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
+
+-- Função RPC atômica para edição concorrente de itens de checklist por ID
+-- Garante que múltiplos usuários marcando itens diferentes do mesmo card nunca se sobrescrevam
+CREATE OR REPLACE FUNCTION public.patch_card_checklist_item(
+  p_card_id TEXT,
+  p_op TEXT,
+  p_item_id TEXT,
+  p_title TEXT DEFAULT NULL,
+  p_is_completed BOOLEAN DEFAULT NULL,
+  p_updated_at TIMESTAMPTZ DEFAULT NOW()
+)
+RETURNS SETOF public.cards AS $$
+DECLARE
+  v_checklist JSONB;
+  v_next JSONB;
+  v_now TIMESTAMPTZ := COALESCE(p_updated_at, NOW());
+  v_next_updated TIMESTAMPTZ;
+  v_next_version INTEGER;
+  v_item_exists BOOLEAN := FALSE;
+BEGIN
+  SELECT COALESCE(checklist, '[]'::jsonb), COALESCE(version, 1) + 1
+  INTO v_checklist, v_next_version
+  FROM public.cards
+  WHERE id = p_card_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  IF p_op = 'add' THEN
+    SELECT EXISTS (
+      SELECT 1 FROM jsonb_array_elements(v_checklist) elem
+      WHERE elem->>'id' = p_item_id
+    ) INTO v_item_exists;
+
+    IF v_item_exists THEN
+      SELECT COALESCE(jsonb_agg(
+        CASE
+          WHEN elem->>'id' = p_item_id THEN
+            elem || jsonb_build_object(
+              'title', COALESCE(p_title, elem->>'title'),
+              'isCompleted', COALESCE(p_is_completed, COALESCE((elem->>'isCompleted')::boolean, FALSE)),
+              'updatedAt', v_now
+            )
+          ELSE elem
+        END
+      ), '[]'::jsonb) INTO v_next
+      FROM jsonb_array_elements(v_checklist) elem;
+    ELSE
+      v_next := v_checklist || jsonb_build_array(
+        jsonb_build_object(
+          'id', p_item_id,
+          'title', COALESCE(p_title, ''),
+          'isCompleted', COALESCE(p_is_completed, FALSE),
+          'updatedAt', v_now
+        )
+      );
+    END IF;
+  ELSIF p_op = 'delete' THEN
+    SELECT COALESCE(jsonb_agg(elem), '[]'::jsonb) INTO v_next
+    FROM jsonb_array_elements(v_checklist) elem
+    WHERE elem->>'id' <> p_item_id;
+  ELSIF p_op = 'toggle' THEN
+    SELECT COALESCE(jsonb_agg(
+      CASE
+        WHEN elem->>'id' = p_item_id THEN
+          elem || jsonb_build_object(
+            'isCompleted', COALESCE(p_is_completed, NOT COALESCE((elem->>'isCompleted')::boolean, FALSE)),
+            'updatedAt', v_now
+          )
+        ELSE elem
+      END
+    ), '[]'::jsonb) INTO v_next
+    FROM jsonb_array_elements(v_checklist) elem;
+  ELSIF p_op = 'update' THEN
+    SELECT COALESCE(jsonb_agg(
+      CASE
+        WHEN elem->>'id' = p_item_id THEN
+          elem || jsonb_build_object(
+            'title', COALESCE(p_title, elem->>'title'),
+            'isCompleted', COALESCE(p_is_completed, COALESCE((elem->>'isCompleted')::boolean, FALSE)),
+            'updatedAt', v_now
+          )
+        ELSE elem
+      END
+    ), '[]'::jsonb) INTO v_next
+    FROM jsonb_array_elements(v_checklist) elem;
+  ELSE
+    v_next := v_checklist;
+  END IF;
+
+  v_next_updated := GREATEST(NOW(), v_now);
+
+  -- Espelha atualização na tabela de compatibilidade public.tasks se o registro existir
+  BEGIN
+    UPDATE public.tasks
+    SET checklist = v_next,
+        updated_at = GREATEST(v_next_updated, COALESCE(updated_at, NOW()) + interval '1 millisecond'),
+        version = v_next_version
+    WHERE id = p_card_id;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END;
+
+  RETURN QUERY
+  UPDATE public.cards
+  SET checklist = v_next,
+      updated_at = GREATEST(v_next_updated, COALESCE(updated_at, NOW()) + interval '1 millisecond'),
+      version = v_next_version
+  WHERE id = p_card_id
+  RETURNING *;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
 DO $$
 DECLARE
   tbl TEXT;
@@ -770,6 +912,7 @@ BEGIN
     END;
   END LOOP;
 END $$;
+
 
 
 

@@ -46,6 +46,8 @@ import {
   diffObjectFields,
   applyChecklistPatch,
   getTaskFieldLabel,
+  getProjectFieldLabel,
+  dedupeColumnsById,
 } from '../utils/helpers.ts';
 
 const STORAGE_KEYS = {
@@ -1301,14 +1303,41 @@ export const StorageService = {
     return false;
   },
 
-  // Atualizar dados de usuário no servidor central
+  // Atualizar dados de usuário no servidor central e parcialmente no Supabase (profiles)
   async updateUserOnServer(userData: Partial<User> & { id: string }): Promise<boolean> {
-    if (!isServerApiAvailable()) return false;
+    const existingLocal = this.getUsers().find((u) => u.id === userData.id);
+    const partialUserDiff: Partial<User> = existingLocal
+      ? diffObjectFields<User>(existingLocal, userData, [
+          'name',
+          'username',
+          'email',
+          'title',
+          'avatarColor',
+          'avatarUrl',
+          'phone',
+          'bio',
+          'password',
+          'tipo',
+          'workspaceId',
+          'workspaceIds',
+          'status',
+          'isActive',
+        ])
+      : { ...userData };
+    delete partialUserDiff.id;
+
+    if (SupabaseService.isConfigured() && Object.keys(partialUserDiff).length > 0) {
+      SupabaseService.updateProfilePartial(userData.id, partialUserDiff).catch((err) => {
+        console.warn('[StorageService] Aviso ao atualizar perfil parcialmente no Supabase:', err);
+      });
+    }
+
+    if (!isServerApiAvailable()) return SupabaseService.isConfigured();
     try {
       const resp = await fetch('/api/users/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(userData),
+        body: JSON.stringify({ id: userData.id, ...partialUserDiff }),
       });
       if (resp.ok) {
         const data = await resp.json();
@@ -2195,11 +2224,15 @@ export const StorageService = {
     projectId: string,
     updates: Partial<Project>,
     action: string = 'update_project'
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<{ success: boolean; project?: Project; conflict?: boolean; error?: string }> {
     const current = this.getProjects();
     const existingProject = current.find((p) => p.id === projectId);
+    const sanitizedUpdates: Partial<Project> = {
+      ...updates,
+      ...(Array.isArray(updates.columns) ? { columns: dedupeColumnsById(updates.columns) } : {}),
+    };
     const minimalUpdates: Partial<Project> = existingProject
-      ? diffObjectFields<Project>(existingProject, updates, [
+      ? diffObjectFields<Project>(existingProject, sanitizedUpdates, [
           'name',
           'description',
           'color',
@@ -2208,15 +2241,19 @@ export const StorageService = {
           'memberIds',
           'isArchived',
         ])
-      : updates;
+      : sanitizedUpdates;
 
     if (existingProject && Object.keys(minimalUpdates).length === 0) {
-      return { success: true };
+      return { success: true, project: existingProject };
     }
 
     const nowIso = getMonotonicIsoTimestamp(existingProject?.updatedAt, existingProject?.createdAt);
+    const nextVersion =
+      typeof existingProject?.version === 'number' ? existingProject.version + 1 : 2;
     const nextList = current.map((p) =>
-      p.id === projectId ? { ...p, ...minimalUpdates, updatedAt: nowIso } : p
+      p.id === projectId
+        ? { ...p, ...minimalUpdates, updatedAt: nowIso, version: nextVersion }
+        : p
     );
     const updatedProject = nextList.find((p) => p.id === projectId);
     localStorage.setItem(STORAGE_KEYS.PROJECTS, JSON.stringify(nextList));
@@ -2256,7 +2293,52 @@ export const StorageService = {
         const parentWorkspace = updatedProject
           ? this.getWorkspaces().find((w) => w.id === updatedProject.workspaceId)
           : undefined;
-        const cloudRes = await SupabaseService.updateProject(projectId, minimalUpdates, updatedProject, parentWorkspace);
+        const cloudRes = await SupabaseService.updateProject(
+          projectId,
+          { ...minimalUpdates, updatedAt: nowIso },
+          updatedProject,
+          parentWorkspace,
+          {
+            expectedUpdatedAt: existingProject?.updatedAt,
+            expectedVersion: existingProject?.version,
+            baseProject: existingProject,
+          }
+        );
+
+        if (cloudRes.success && cloudRes.project) {
+          const latestProjects = this.getProjects();
+          const reconciledList = latestProjects.map((p) =>
+            p.id === projectId ? cloudRes.project! : p
+          );
+          localStorage.setItem(STORAGE_KEYS.PROJECTS, JSON.stringify(reconciledList));
+          writeIndexedDB(STORAGE_KEYS.PROJECTS, reconciledList).catch(() => {});
+
+          if (cloudRes.conflict) {
+            RealtimeService.notifyLocalEntityUpdate('projects', reconciledList, {
+              action: 'conflict_reconciled',
+              targetId: projectId,
+            });
+            const fieldsList = cloudRes.conflictedFields || [];
+            const labels = fieldsList.map(getProjectFieldLabel).join(', ');
+            RealtimeService.emitConflict({
+              entity: 'project',
+              entityId: projectId,
+              entityTitle: cloudRes.project.name,
+              conflictedFields: fieldsList,
+              resolvedAt: new Date().toISOString(),
+              message: labels
+                ? `Quadro "${cloudRes.project.name}" atualizado com a edição mais recente (${labels}).`
+                : `Quadro "${cloudRes.project.name}" atualizado com a versão mais recente da equipe.`,
+            });
+          }
+
+          return {
+            success: true,
+            project: cloudRes.project,
+            conflict: cloudRes.conflict,
+          };
+        }
+
         if (!cloudRes.success) {
           enqueuePendingSync({ type: 'update_project', id: projectId, payload: { updates: minimalUpdates } });
         }
@@ -2266,7 +2348,7 @@ export const StorageService = {
       }
     }
 
-    return { success: true };
+    return { success: true, project: updatedProject };
   },
 
   /**
@@ -2414,7 +2496,7 @@ export const StorageService = {
       return { success: true, workspace: existingWs };
     }
 
-    const nowIso = new Date().toISOString();
+    const nowIso = getMonotonicIsoTimestamp(existingWs?.updatedAt, existingWs?.createdAt);
     let updatedWorkspace: Workspace | undefined;
     const nextList = sortWorkspacesByOrder(
       current.map((w) => {
@@ -2424,15 +2506,41 @@ export const StorageService = {
       })
     );
 
-    this.saveWorkspaces(nextList, true, {
-      action,
-      targetId: workspaceId,
-      replaceAll: true,
-      skipCloudPush: true,
-    });
+    localStorage.setItem(STORAGE_KEYS.WORKSPACES, JSON.stringify(nextList));
+    writeIndexedDB(STORAGE_KEYS.WORKSPACES, nextList).catch(() => {});
+
+    // Broadcast delta compacto (apenas o workspace alterado)
+    if (updatedWorkspace) {
+      RealtimeService.broadcast('workspaces', [updatedWorkspace], {
+        action,
+        targetId: workspaceId,
+      });
+
+      if (typeof window !== 'undefined' && isServerApiAvailable()) {
+        const deltaPayload = JSON.stringify({
+          workspaces: [updatedWorkspace],
+          clientId: RealtimeService.getClientId(),
+          action,
+        });
+        fetch('/api/sync/state', {
+          method: 'POST',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: deltaPayload,
+          keepalive: deltaPayload.length < 60000,
+        })
+          .then(async (res) => {
+            if (res.ok) {
+              const json = await res.json().catch(() => null);
+              if (json?.version) RealtimeService.updateKnownServerVersion(Number(json.version));
+            }
+          })
+          .catch(() => {});
+      }
+    }
 
     if (SupabaseService.isConfigured()) {
-      SupabaseService.updateWorkspace(workspaceId, minimalUpdates).catch((err) => {
+      SupabaseService.updateWorkspace(workspaceId, { ...minimalUpdates, updatedAt: nowIso }).catch((err) => {
         console.warn('[StorageService] Erro ao atualizar workspace no Supabase:', err);
       });
     }
@@ -3863,6 +3971,7 @@ export const StorageService = {
     }
 
     const expectedUpdatedAt = options?.expectedUpdatedAt || existingLocal?.updatedAt;
+    const expectedVersion = existingLocal?.version;
     // Timestamp monotônico protege contra clock skew entre dispositivos iOS/Android/Desktop
     const nowIso = getMonotonicIsoTimestamp(
       updates.updatedAt,
@@ -3872,11 +3981,21 @@ export const StorageService = {
     );
     const normalizedUpdates: Partial<Task> = { ...partialDiff, updatedAt: nowIso };
 
+    // Extrai somente os valores base dos campos modificados para reconciliação 3-way no servidor
+    const compactBaseFields: Partial<Task> = {};
+    if (baseForDiff) {
+      changedKeys.forEach((k) => {
+        (compactBaseFields as any)[k] = (baseForDiff as any)[k];
+      });
+    }
+
     // 1. Atualiza estado local imediatamente (otimista)
+    const optimisticVersion =
+      typeof existingLocal?.version === 'number' ? existingLocal.version + 1 : 2;
     const optimisticTask: Task | undefined = existingLocal
-      ? { ...existingLocal, ...normalizedUpdates }
+      ? { ...existingLocal, ...normalizedUpdates, version: optimisticVersion }
       : fallbackFullTask
-      ? { ...fallbackFullTask, ...normalizedUpdates }
+      ? { ...fallbackFullTask, ...normalizedUpdates, version: fallbackFullTask.version || 1 }
       : undefined;
 
     const updatedList = existingLocal
@@ -3896,13 +4015,14 @@ export const StorageService = {
       });
     }
 
-    // 2. Envia patch parcial ao servidor central (/api/sync/state) com verificação de conflito por updatedAt
+    // 2. Envia patch parcial ao servidor central (/api/sync/state) com verificação de conflito por updatedAt e 3-way merge
     if (typeof window !== 'undefined' && isServerApiAvailable()) {
       const patchPayload = JSON.stringify({
         taskPatch: {
           id: taskId,
           updates: normalizedUpdates,
           expectedUpdatedAt,
+          baseTask: Object.keys(compactBaseFields).length > 0 ? compactBaseFields : undefined,
           fallbackTask: !existingLocal ? fallbackFullTask : undefined,
         },
         clientId: RealtimeService.getClientId(),
@@ -3922,8 +4042,11 @@ export const StorageService = {
             RealtimeService.updateKnownServerVersion(json.version);
           }
           if (json?.conflict && json?.task) {
+            // Substituição autoritativa pelo registro reconciliado do servidor (evita manter otimista obsoleto)
             const latest = this.getTasks();
             const reconciledList = latest.map((t) => (t.id === taskId ? json.task : t));
+            localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(reconciledList));
+            writeIndexedDB(STORAGE_KEYS.TASKS, reconciledList).catch(() => {});
             RealtimeService.notifyLocalEntityUpdate('tasks', reconciledList, {
               action: 'conflict_reconciled',
               targetId: taskId,
@@ -3945,23 +4068,27 @@ export const StorageService = {
         .catch(() => {});
     }
 
-    // 3. Persiste parcialmente no Supabase com proteção de conflito por timestamp (`updated_at`) e fila de reenvio
+    // 3. Persiste parcialmente no Supabase com CAS por `updated_at`/`version` e reconciliação 3-way
     if (SupabaseService.isConfigured()) {
       try {
         const cloudRes = await SupabaseService.updateTask(taskId, normalizedUpdates, {
           expectedUpdatedAt,
+          expectedVersion,
           baseTask: baseForDiff,
         });
 
         if (cloudRes.success && cloudRes.task) {
-          // Reconcilia o estado local com o retorno autoritativo do servidor (especialmente em caso de conflito)
           const latest = this.getTasks();
-          const mergedList = mergeTaskLists(latest, [cloudRes.task], getDeletedTaskIds());
-          localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(mergedList));
-          writeIndexedDB(STORAGE_KEYS.TASKS, mergedList).catch(() => {});
+          // Em caso de conflito, substitui autoritativamente o registro pelo retorno do servidor
+          // (evitando que o timestamp otimista local descarte a edição mais recente de outro usuário)
+          const nextTasks = cloudRes.conflict
+            ? latest.map((t) => (t.id === taskId ? cloudRes.task! : t))
+            : mergeTaskLists(latest, [cloudRes.task], getDeletedTaskIds());
+          localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(nextTasks));
+          writeIndexedDB(STORAGE_KEYS.TASKS, nextTasks).catch(() => {});
 
           if (cloudRes.conflict) {
-            RealtimeService.notifyLocalEntityUpdate('tasks', mergedList, {
+            RealtimeService.notifyLocalEntityUpdate('tasks', nextTasks, {
               action: 'conflict_reconciled',
               targetId: taskId,
             });
@@ -4127,38 +4254,79 @@ export const StorageService = {
     }>
   ): Promise<{ success: boolean }> {
     if (!Array.isArray(updates) || updates.length === 0) return { success: true };
-    const nowIso = new Date().toISOString();
     const updateMap = new Map(updates.map((u) => [u.id, u]));
     const current = this.getTasks();
+    const prevById = new Map<string, Task>(current.map((t) => [t.id, t]));
+    const changedTasks: Task[] = [];
+    const partialPerId = new Map<string, Partial<Task>>();
+
     const updatedList = current.map((t) => {
       const u = updateMap.get(t.id);
       if (!u) return t;
-      return {
+      const partial: Partial<Task> = {};
+      if (u.columnId !== undefined && u.columnId !== t.columnId) partial.columnId = u.columnId;
+      if (u.order !== undefined && u.order !== t.order) partial.order = u.order;
+      if (u.isCompleted !== undefined && u.isCompleted !== t.isCompleted) partial.isCompleted = u.isCompleted;
+      if (u.completedAt !== undefined && u.completedAt !== t.completedAt) partial.completedAt = u.completedAt;
+      if (u.activities !== undefined) partial.activities = u.activities;
+      if (Object.keys(partial).length === 0) return t;
+
+      const ts = getMonotonicIsoTimestamp(t.updatedAt, t.createdAt);
+      partial.updatedAt = ts;
+      partialPerId.set(t.id, partial);
+
+      const nextTask: Task = {
         ...t,
-        ...(u.columnId !== undefined ? { columnId: u.columnId } : {}),
-        ...(u.order !== undefined ? { order: u.order } : {}),
-        ...(u.isCompleted !== undefined ? { isCompleted: u.isCompleted } : {}),
-        ...(u.completedAt !== undefined ? { completedAt: u.completedAt } : {}),
-        ...(u.activities !== undefined ? { activities: u.activities } : {}),
-        updatedAt: nowIso,
+        ...partial,
+        version: typeof t.version === 'number' ? t.version + 1 : 2,
       };
+      changedTasks.push(nextTask);
+      return nextTask;
     });
 
-    this.saveTasks(updatedList, true, { action: 'reorder_tasks', skipCloudPush: true });
+    if (changedTasks.length === 0) return { success: true };
+
+    localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(updatedList));
+    writeIndexedDB(STORAGE_KEYS.TASKS, updatedList).catch(() => {});
+
+    // Broadcast delta compacto contendo APENAS os cartões efetivamente alterados
+    RealtimeService.broadcast('tasks', changedTasks, {
+      action: 'reorder_tasks',
+    });
+
+    if (typeof window !== 'undefined' && isServerApiAvailable()) {
+      const deltaPayload = JSON.stringify({
+        tasks: changedTasks,
+        clientId: RealtimeService.getClientId(),
+        action: 'reorder_tasks',
+      });
+      fetch('/api/sync/state', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: deltaPayload,
+        keepalive: deltaPayload.length < 60000,
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            const json = await res.json().catch(() => null);
+            if (json?.version) RealtimeService.updateKnownServerVersion(Number(json.version));
+          }
+        })
+        .catch(() => {});
+    }
 
     if (SupabaseService.isConfigured()) {
       try {
         await Promise.all(
-          updates.map((u) =>
-            SupabaseService.updateTask(u.id, {
-              ...(u.columnId !== undefined ? { columnId: u.columnId } : {}),
-              ...(u.order !== undefined ? { order: u.order } : {}),
-              ...(u.isCompleted !== undefined ? { isCompleted: u.isCompleted } : {}),
-              ...(u.completedAt !== undefined ? { completedAt: u.completedAt } : {}),
-              ...(u.activities !== undefined ? { activities: u.activities } : {}),
-              updatedAt: nowIso,
-            })
-          )
+          Array.from(partialPerId.entries()).map(([id, partial]) => {
+            const prev = prevById.get(id);
+            return SupabaseService.updateTask(id, partial, {
+              expectedUpdatedAt: prev?.updatedAt,
+              expectedVersion: prev?.version,
+              baseTask: prev,
+            });
+          })
         );
       } catch (e) {
         console.warn('[StorageService] Erro ao atualizar lote de tarefas no Supabase:', e);

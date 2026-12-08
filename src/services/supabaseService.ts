@@ -21,7 +21,12 @@ import {
   ChecklistPatch,
   StockWithdrawalLog,
 } from '../types/index.ts';
-import { applyChecklistPatch, reconcileTaskUpdateWithServer } from '../utils/helpers.ts';
+import {
+  applyChecklistPatch,
+  dedupeColumnsById,
+  reconcileProjectUpdateWithServer,
+  reconcileTaskUpdateWithServer,
+} from '../utils/helpers.ts';
 
 const SUPABASE_CONFIG_KEY = 'operatask_supabase_config_v1';
 
@@ -802,7 +807,7 @@ export class SupabaseService {
       return [];
     };
 
-    const parsedCols = parseJsonArray(row?.columns);
+    const parsedCols = dedupeColumnsById(parseJsonArray(row?.columns));
     const parsedMembers = parseJsonArray(row?.member_ids);
     return {
       id: String(row?.id || ''),
@@ -967,66 +972,178 @@ export class SupabaseService {
     projectId: string,
     updates: Partial<Project>,
     fallbackFullProject?: Project,
-    fallbackWorkspace?: Workspace
-  ): Promise<{ success: boolean; error?: string }> {
+    fallbackWorkspace?: Workspace,
+    options?: { expectedUpdatedAt?: string; expectedVersion?: number; baseProject?: Partial<Project> }
+  ): Promise<{
+    success: boolean;
+    project?: Project;
+    conflict?: boolean;
+    conflictedFields?: string[];
+    error?: string;
+  }> {
     const client = this.getClient();
     if (!client) {
       return { success: false, error: 'Supabase não conectado' };
     }
 
     try {
-      // Nota: a tabela public.projects não possui coluna updated_at no schema padrão
-      const payload: Record<string, any> = {};
-      if (updates.name !== undefined) payload.name = updates.name;
-      if (updates.description !== undefined) payload.description = updates.description;
-      if (updates.color !== undefined) payload.color = updates.color;
-      if (updates.icon !== undefined) payload.icon = updates.icon;
-      if (updates.columns !== undefined) payload.columns = updates.columns;
-      if (updates.memberIds !== undefined) payload.member_ids = updates.memberIds;
-      if (updates.isArchived !== undefined) payload.is_archived = updates.isArchived;
+      const buildRowPayload = (patch: Partial<Project>, extraMeta?: { updatedAt?: string; version?: number }) => {
+        const payload: Record<string, any> = {};
+        if (patch.name !== undefined) payload.name = patch.name;
+        if (patch.description !== undefined) payload.description = patch.description;
+        if (patch.color !== undefined) payload.color = patch.color;
+        if (patch.icon !== undefined) payload.icon = patch.icon;
+        if (patch.columns !== undefined) payload.columns = dedupeColumnsById(patch.columns);
+        if (patch.memberIds !== undefined) payload.member_ids = patch.memberIds;
+        if (patch.isArchived !== undefined) payload.is_archived = patch.isArchived;
+        if (extraMeta?.updatedAt) payload.updated_at = extraMeta.updatedAt;
+        if (typeof extraMeta?.version === 'number') payload.version = extraMeta.version;
+        return payload;
+      };
 
-      if (Object.keys(payload).length === 0) {
-        return { success: true };
-      }
-
-      let currentPayload = { ...payload };
-      let lastError: any = null;
-      for (let attempt = 0; attempt < 6; attempt++) {
-        if (Object.keys(currentPayload).length === 0) {
-          return { success: true };
+      const runSafeProjectUpdate = async (
+        rowPayload: Record<string, any>,
+        guardUpdatedAt?: string | null
+      ): Promise<{ data: any; error: any; matched: boolean }> => {
+        let currentPayload = { ...rowPayload };
+        let useGuard = Boolean(guardUpdatedAt);
+        let lastError: any = null;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const meaningful = Object.keys(currentPayload).filter(
+            (k) => k !== 'updated_at' && k !== 'version'
+          );
+          if (meaningful.length === 0) {
+            return { data: null, error: null, matched: true };
+          }
+          let query = client.from('projects').update(currentPayload).eq('id', projectId);
+          if (useGuard && guardUpdatedAt) {
+            query = query.eq('updated_at', guardUpdatedAt);
+          }
+          const { data, error } = await query.select('*');
+          if (!error) {
+            const matchedRow = Array.isArray(data) ? data[0] || null : data || null;
+            return { data: matchedRow, error: null, matched: Boolean(matchedRow) };
+          }
+          lastError = error;
+          const badCol = this.extractUnknownColumn(error);
+          if (badCol === 'updated_at' && useGuard) {
+            useGuard = false;
+            delete currentPayload.updated_at;
+            continue;
+          }
+          if (badCol && badCol in currentPayload) {
+            delete currentPayload[badCol];
+            continue;
+          }
+          break;
         }
-        const { data, error } = await client
-          .from('projects')
-          .update(currentPayload)
-          .eq('id', projectId)
-          .select('id');
+        return { data: null, error: lastError, matched: false };
+      };
 
-        if (!error) {
+      let effectiveUpdates: Partial<Project> = { ...updates };
+      let conflictedFields: string[] = [];
+      let conflictDetected = false;
+      let expectedMs = options?.expectedUpdatedAt ? Date.parse(options.expectedUpdatedAt) : NaN;
+      let expectedVersion = typeof options?.expectedVersion === 'number' ? options.expectedVersion : undefined;
+
+      // Controle otimista por timestamp/versão com até 2 rodadas de reconciliação CAS
+      for (let casAttempt = 0; casAttempt < 2; casAttempt++) {
+        let serverRow: any = null;
+        if (!Number.isNaN(expectedMs) || expectedVersion !== undefined || casAttempt > 0) {
+          const sel = await client.from('projects').select('*').eq('id', projectId).maybeSingle();
+          if (!sel.error) serverRow = sel.data;
+        }
+
+        let nextUpdatedAt = new Date().toISOString();
+        let nextVersion: number | undefined;
+
+        if (serverRow) {
+          const serverMs = serverRow.updated_at ? Date.parse(serverRow.updated_at) : NaN;
+          const serverVer = typeof serverRow.version === 'number' ? serverRow.version : undefined;
+          const isVersionConflict =
+            expectedVersion !== undefined && serverVer !== undefined && serverVer > expectedVersion;
+          const isTimeConflict =
+            !Number.isNaN(expectedMs) && !Number.isNaN(serverMs) && serverMs > expectedMs + 50;
+
+          if (isVersionConflict || isTimeConflict || casAttempt > 0) {
+            const serverProject = this.mapRowToProject(serverRow);
+            const reconciled = reconcileProjectUpdateWithServer(
+              effectiveUpdates,
+              serverProject,
+              options?.baseProject
+            );
+            conflictedFields = Array.from(new Set([...conflictedFields, ...reconciled.conflictedFields]));
+            conflictDetected = conflictedFields.length > 0;
+
+            const safeKeys = Object.keys(reconciled.safeUpdatesToApply);
+            if (safeKeys.length === 0) {
+              return {
+                success: true,
+                project: serverProject,
+                conflict: conflictDetected,
+                conflictedFields,
+              };
+            }
+            effectiveUpdates = reconciled.safeUpdatesToApply;
+          }
+
+          if (!Number.isNaN(serverMs)) {
+            nextUpdatedAt = new Date(Math.max(Date.now(), serverMs + 1)).toISOString();
+          }
+          if (serverVer !== undefined) {
+            nextVersion = serverVer + 1;
+          }
+        } else if (expectedVersion !== undefined) {
+          nextVersion = expectedVersion + 1;
+        }
+
+        const rowPayload = buildRowPayload(effectiveUpdates, {
+          updatedAt: nextUpdatedAt,
+          version: nextVersion,
+        });
+        const meaningful = Object.keys(rowPayload).filter((k) => k !== 'updated_at' && k !== 'version');
+        if (meaningful.length === 0) {
+          return { success: true, conflict: conflictDetected, conflictedFields };
+        }
+
+        const guardTs = serverRow?.updated_at || null;
+        const { data, error, matched } = await runSafeProjectUpdate(rowPayload, guardTs);
+
+        if (!error && matched) {
+          return {
+            success: true,
+            project: data ? this.mapRowToProject(data) : undefined,
+            conflict: conflictDetected,
+            conflictedFields,
+          };
+        }
+
+        if (!error && !matched) {
+          // Se usamos CAS guard e 0 linhas foram afetadas, outro usuário alterou no mesmo instante -> reconcilia!
+          if (guardTs && casAttempt === 0) {
+            expectedMs = 0;
+            continue;
+          }
           // Se o projeto ainda não existia no Supabase (0 linhas afetadas), cria com o objeto completo
-          if ((!data || data.length === 0) && fallbackFullProject) {
+          if (fallbackFullProject) {
             const created = await this.createProject(fallbackFullProject, fallbackWorkspace);
-            return { success: created.success, error: created.error };
+            return { success: created.success, project: created.project, error: created.error };
           }
           return { success: true };
         }
-        lastError = error;
-        const badCol = this.extractUnknownColumn(error);
-        if (badCol && badCol in currentPayload) {
-          delete currentPayload[badCol];
-          continue;
+
+        if (error && !error.message?.includes('does not exist')) {
+          console.warn('[SupabaseService] Erro ao atualizar projeto:', error);
+          if (fallbackFullProject) {
+            const created = await this.createProject(fallbackFullProject, fallbackWorkspace);
+            if (created.success) return { success: true, project: created.project };
+          }
+          return { success: false, error: error.message };
         }
-        break;
+        return { success: true };
       }
 
-      if (lastError && !lastError.message?.includes('does not exist')) {
-        console.warn('[SupabaseService] Erro ao atualizar projeto:', lastError);
-        if (fallbackFullProject) {
-          const created = await this.createProject(fallbackFullProject, fallbackWorkspace);
-          if (created.success) return { success: true };
-        }
-        return { success: false, error: lastError.message };
-      }
-      return { success: true };
+      return { success: true, conflict: conflictDetected, conflictedFields };
     } catch (e: any) {
       return { success: false, error: e.message };
     }
@@ -1654,6 +1771,7 @@ export class SupabaseService {
       frameColor: row.frame_color || '',
       createdAt: row.created_at || new Date().toISOString(),
       updatedAt: row.updated_at || new Date().toISOString(),
+      version: typeof row.version === 'number' ? row.version : undefined,
     };
   }
 
@@ -1687,6 +1805,7 @@ export class SupabaseService {
     if (task.order !== undefined) row.order_index = task.order;
     if (task.frameColor !== undefined) row.frame_color = task.frameColor;
     if (task.createdAt !== undefined) row.created_at = task.createdAt;
+    if (typeof task.version === 'number') row.version = task.version;
     row.updated_at = task.updatedAt || new Date().toISOString();
     return row;
   }
@@ -1879,12 +1998,13 @@ export class SupabaseService {
 
   /**
    * Atualizar uma tarefa existente no Supabase (U do CRUD) enviando EXCLUSIVAMENTE
-   * os campos alterados e protegendo contra sobrescritas por timestamp/versão (`updated_at`).
+   * os campos alterados e protegendo contra sobrescritas por timestamp/versão (`updated_at` / `version`)
+   * com bloqueio otimista (CAS) e retentativa automática de reconciliação campo a campo.
    */
   static async updateTask(
     taskId: string,
     updates: Partial<Task>,
-    options?: { expectedUpdatedAt?: string; baseTask?: Partial<Task> }
+    options?: { expectedUpdatedAt?: string; expectedVersion?: number; baseTask?: Partial<Task> }
   ): Promise<{
     success: boolean;
     task?: Task;
@@ -1900,22 +2020,31 @@ export class SupabaseService {
     try {
       const runSafeUpdate = async (
         table: 'cards' | 'tasks',
-        rowPayload: Record<string, any>
+        rowPayload: Record<string, any>,
+        guardUpdatedAt?: string | null
       ): Promise<{ data: any; error: any }> => {
         let currentUpdates = { ...rowPayload };
-        for (let attempt = 0; attempt < 10; attempt++) {
-          if (Object.keys(currentUpdates).length === 0) {
+        let useGuard = Boolean(guardUpdatedAt);
+        for (let attempt = 0; attempt < 12; attempt++) {
+          const meaningful = Object.keys(currentUpdates).filter(
+            (k) => k !== 'updated_at' && k !== 'version'
+          );
+          if (meaningful.length === 0) {
             return { data: null, error: null };
           }
-          const res = await client
-            .from(table)
-            .update(currentUpdates)
-            .eq('id', taskId)
-            .select()
-            .maybeSingle();
+          let query = client.from(table).update(currentUpdates).eq('id', taskId);
+          if (useGuard && guardUpdatedAt) {
+            query = query.eq('updated_at', guardUpdatedAt);
+          }
+          const res = await query.select().maybeSingle();
           if (!res.error) return res;
 
           const badCol = this.extractUnknownColumn(res.error);
+          if (badCol === 'updated_at' && useGuard) {
+            useGuard = false;
+            delete currentUpdates.updated_at;
+            continue;
+          }
           if (badCol && badCol in currentUpdates) {
             delete currentUpdates[badCol];
             continue;
@@ -1939,79 +2068,119 @@ export class SupabaseService {
       let conflictedFields: string[] = [];
       let conflictDetected = false;
       let targetTable: 'cards' | 'tasks' = 'cards';
+      let expectedMs = options?.expectedUpdatedAt ? Date.parse(options.expectedUpdatedAt) : NaN;
+      const expectedVersion =
+        typeof options?.expectedVersion === 'number' ? options.expectedVersion : undefined;
 
-      // Prevenção de conflitos por timestamp (`updated_at`):
-      // Se o servidor já possui uma edição mais recente que a versão base do cliente,
-      // reconcilia campo a campo e prioriza o dado mais recente do servidor em conflitos no mesmo campo.
-      if (options?.expectedUpdatedAt) {
-        const expectedMs = Date.parse(options.expectedUpdatedAt);
-        if (!Number.isNaN(expectedMs)) {
-          const { row: serverRow, table } = await fetchServerRow();
-          targetTable = table;
-          if (serverRow && serverRow.updated_at) {
-            const serverMs = Date.parse(serverRow.updated_at);
-            if (!Number.isNaN(serverMs) && serverMs > expectedMs + 50) {
-              const serverTask = this.mapRowToTask(serverRow);
-              const reconciled = reconcileTaskUpdateWithServer(
-                effectiveUpdates,
-                serverTask,
-                options.baseTask
-              );
-              conflictedFields = reconciled.conflictedFields;
-              conflictDetected = conflictedFields.length > 0;
+      // Bloqueio otimista (CAS) com até 3 tentativas: garante que duas edições simultâneas
+      // nunca se sobrescrevam silenciosamente mesmo no mesmo milissegundo.
+      for (let casAttempt = 0; casAttempt < 3; casAttempt++) {
+        let serverRow: any = null;
+        if (!Number.isNaN(expectedMs) || expectedVersion !== undefined || casAttempt > 0) {
+          const fetched = await fetchServerRow();
+          serverRow = fetched.row;
+          targetTable = fetched.table;
+        }
 
-              const safeKeys = Object.keys(reconciled.safeUpdatesToApply);
-              if (safeKeys.length === 0) {
-                // Todos os campos alterados localmente colidiram com edições mais recentes no servidor:
-                // não sobrescreve o servidor e retorna a versão autoritativa mais nova.
-                return {
-                  success: true,
-                  task: serverTask,
-                  conflict: conflictDetected,
-                  conflictedFields,
-                };
-              }
+        if (serverRow) {
+          const serverMs = serverRow.updated_at ? Date.parse(serverRow.updated_at) : NaN;
+          const serverVer = typeof serverRow.version === 'number' ? serverRow.version : undefined;
+          const isVersionConflict =
+            expectedVersion !== undefined && serverVer !== undefined && serverVer > expectedVersion;
+          const isTimeConflict =
+            !Number.isNaN(expectedMs) && !Number.isNaN(serverMs) && serverMs > expectedMs + 50;
 
-              effectiveUpdates = {
-                ...reconciled.safeUpdatesToApply,
-                updatedAt: new Date(Math.max(Date.now(), serverMs + 1)).toISOString(),
+          if (isVersionConflict || isTimeConflict || casAttempt > 0) {
+            const serverTask = this.mapRowToTask(serverRow);
+            const reconciled = reconcileTaskUpdateWithServer(
+              effectiveUpdates,
+              serverTask,
+              options?.baseTask
+            );
+            conflictedFields = Array.from(new Set([...conflictedFields, ...reconciled.conflictedFields]));
+            conflictDetected = conflictedFields.length > 0;
+
+            const safeKeys = Object.keys(reconciled.safeUpdatesToApply);
+            if (safeKeys.length === 0) {
+              // Todos os campos alterados localmente colidiram com edições mais recentes no servidor:
+              // não sobrescreve o servidor e retorna a versão autoritativa mais nova.
+              return {
+                success: true,
+                task: serverTask,
+                conflict: conflictDetected,
+                conflictedFields,
               };
             }
+
+            effectiveUpdates = {
+              ...reconciled.safeUpdatesToApply,
+              updatedAt: new Date(
+                Math.max(Date.now(), !Number.isNaN(serverMs) ? serverMs + 1 : 0)
+              ).toISOString(),
+              ...(serverVer !== undefined ? { version: serverVer + 1 } : {}),
+            };
+          } else {
+            effectiveUpdates = {
+              ...effectiveUpdates,
+              updatedAt: new Date(
+                Math.max(
+                  Date.now(),
+                  effectiveUpdates.updatedAt ? Date.parse(effectiveUpdates.updatedAt) || 0 : 0,
+                  !Number.isNaN(serverMs) ? serverMs + 1 : 0
+                )
+              ).toISOString(),
+              ...(serverVer !== undefined ? { version: serverVer + 1 } : {}),
+            };
           }
         }
+
+        const rowUpdates = this.mapTaskToRow(effectiveUpdates);
+        delete rowUpdates.id; // Garante que o ID nunca seja alterado
+
+        // Garante que existe ao menos um campo real além de updated_at/version para enviar
+        const meaningfulKeys = Object.keys(rowUpdates).filter(
+          (k) => k !== 'updated_at' && k !== 'version'
+        );
+        if (meaningfulKeys.length === 0) {
+          return { success: true, conflict: conflictDetected, conflictedFields };
+        }
+
+        const guardUpdatedAt = serverRow?.updated_at || null;
+        let { data, error } = await runSafeUpdate(targetTable, rowUpdates, guardUpdatedAt);
+
+        if (
+          targetTable === 'cards' &&
+          error &&
+          (error.code === '42P01' || error.message?.includes('does not exist'))
+        ) {
+          const fallback = await runSafeUpdate('tasks', rowUpdates, guardUpdatedAt);
+          data = fallback.data;
+          error = fallback.error;
+        } else if (!error && data && targetTable === 'cards') {
+          runSafeUpdate('tasks', rowUpdates).catch(() => {});
+        }
+
+        if (error) {
+          console.warn('[Supabase CRUD] Erro ao atualizar tarefa:', error.message);
+          return { success: false, error: error.message };
+        }
+
+        // Se a guarda CAS retornou null (outro usuário gravou no exato intervalo), re-lê e reconcilia!
+        if (!data && guardUpdatedAt && casAttempt < 2) {
+          expectedMs = 0;
+          continue;
+        }
+
+        const updated = data ? this.mapRowToTask(data) : undefined;
+        return {
+          success: true,
+          task: updated,
+          conflict: conflictDetected,
+          conflictedFields,
+        };
       }
 
-      const rowUpdates = this.mapTaskToRow(effectiveUpdates);
-      delete rowUpdates.id; // Garante que o ID nunca seja alterado
-
-      // Garante que existe ao menos um campo real além de updated_at para enviar
-      const meaningfulKeys = Object.keys(rowUpdates).filter((k) => k !== 'updated_at');
-      if (meaningfulKeys.length === 0) {
-        return { success: true, conflict: conflictDetected, conflictedFields };
-      }
-
-      let { data, error } = await runSafeUpdate(targetTable, rowUpdates);
-
-      if (targetTable === 'cards' && error && (error.code === '42P01' || error.message?.includes('does not exist'))) {
-        const fallback = await runSafeUpdate('tasks', rowUpdates);
-        data = fallback.data;
-        error = fallback.error;
-      } else if (!error && targetTable === 'cards') {
-        runSafeUpdate('tasks', rowUpdates).catch(() => {});
-      }
-
-      if (error) {
-        console.warn('[Supabase CRUD] Erro ao atualizar tarefa:', error.message);
-        return { success: false, error: error.message };
-      }
-
-      const updated = data ? this.mapRowToTask(data) : undefined;
-      return {
-        success: true,
-        task: updated,
-        conflict: conflictDetected,
-        conflictedFields,
-      };
+      return { success: true, conflict: conflictDetected, conflictedFields };
     } catch (err: any) {
       console.error('[Supabase CRUD] Exceção ao atualizar tarefa:', err);
       return { success: false, error: err.message };
@@ -2021,7 +2190,7 @@ export class SupabaseService {
   /**
    * Mutação isolada de um único item da checklist (por ID do item).
    * Tenta RPC atômica no Postgres (`patch_card_checklist_item`) e, se não instalada,
-   * realiza leitura-mesclagem-gravação enviando EXCLUSIVAMENTE `checklist` e `updated_at`,
+   * realiza read-merge-write com CAS (até 3 tentativas) enviando EXCLUSIVAMENTE `checklist` e `updated_at`,
    * impedindo que dois usuários marcando itens diferentes sobrescrevam o progresso um do outro.
    */
   static async patchTaskChecklistItem(
@@ -2036,7 +2205,7 @@ export class SupabaseService {
     const nowIso = patch.updatedAt || new Date().toISOString();
 
     try {
-      // 1. Tenta RPC atômica no servidor (se o usuário executou o SQL atualizado)
+      // 1. Tenta RPC atômica no servidor (lock FOR UPDATE por linha no Postgres)
       try {
         const rpcRes = await client.rpc('patch_card_checklist_item', {
           p_card_id: taskId,
@@ -2059,84 +2228,98 @@ export class SupabaseService {
           }
         }
       } catch {
-        // RPC opcional ausente: prossegue com read-merge-write isolado por item ID
+        // RPC opcional ausente: prossegue com read-merge-write com guarda CAS por item ID
       }
 
-      // 2. Read-merge-write isolado: lê apenas `checklist` e `updated_at` atuais do servidor
-      let table: 'cards' | 'tasks' = 'cards';
-      let selectRes = await client
-        .from('cards')
-        .select('id, checklist, updated_at')
-        .eq('id', taskId)
-        .maybeSingle();
-
-      if (
-        selectRes.error &&
-        (selectRes.error.code === '42P01' || selectRes.error.message?.includes('does not exist'))
-      ) {
-        table = 'tasks';
-        selectRes = await client
-          .from('tasks')
+      // 2. Fallback atômico lock-free (CAS com até 3 retentativas): lê apenas `checklist` e `updated_at` atuais
+      let lastError: string | undefined;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let table: 'cards' | 'tasks' = 'cards';
+        let selectRes = await client
+          .from('cards')
           .select('id, checklist, updated_at')
           .eq('id', taskId)
           .maybeSingle();
-      }
 
-      if (selectRes.error) {
-        return { success: false, error: selectRes.error.message };
-      }
+        if (
+          selectRes.error &&
+          (selectRes.error.code === '42P01' || selectRes.error.message?.includes('does not exist'))
+        ) {
+          table = 'tasks';
+          selectRes = await client
+            .from('tasks')
+            .select('id, checklist, updated_at')
+            .eq('id', taskId)
+            .maybeSingle();
+        }
 
-      if (!selectRes.data) {
-        return { success: false, error: 'Card não encontrado no servidor.' };
-      }
+        if (selectRes.error) {
+          return { success: false, error: selectRes.error.message };
+        }
 
-      const rawChecklist = selectRes.data.checklist;
-      const serverChecklist: ChecklistItem[] = Array.isArray(rawChecklist)
-        ? rawChecklist
-        : typeof rawChecklist === 'string'
-        ? (() => {
-            try {
-              const p = JSON.parse(rawChecklist);
-              return Array.isArray(p) ? p : [];
-            } catch {
-              return [];
-            }
-          })()
-        : [];
+        if (!selectRes.data) {
+          return { success: false, error: 'Card não encontrado no servidor.' };
+        }
 
-      const nextChecklist = applyChecklistPatch(serverChecklist, { ...patch, updatedAt: nowIso });
-      const serverMs = selectRes.data.updated_at ? Date.parse(selectRes.data.updated_at) : 0;
-      const nextUpdatedAt = new Date(
-        Math.max(Date.now(), Number.isNaN(serverMs) ? 0 : serverMs + 1)
-      ).toISOString();
+        const rawChecklist = selectRes.data.checklist;
+        const serverChecklist: ChecklistItem[] = Array.isArray(rawChecklist)
+          ? rawChecklist
+          : typeof rawChecklist === 'string'
+          ? (() => {
+              try {
+                const p = JSON.parse(rawChecklist);
+                return Array.isArray(p) ? p : [];
+              } catch {
+                return [];
+              }
+            })()
+          : [];
 
-      // Envia EXCLUSIVAMENTE `checklist` e `updated_at`
-      const { data, error } = await client
-        .from(table)
-        .update({ checklist: nextChecklist, updated_at: nextUpdatedAt })
-        .eq('id', taskId)
-        .select()
-        .maybeSingle();
+        const nextChecklist = applyChecklistPatch(serverChecklist, { ...patch, updatedAt: nowIso });
+        const serverUpdatedAt = selectRes.data.updated_at || null;
+        const serverMs = serverUpdatedAt ? Date.parse(serverUpdatedAt) : 0;
+        const nextUpdatedAt = new Date(
+          Math.max(Date.now(), Number.isNaN(serverMs) ? 0 : serverMs + 1)
+        ).toISOString();
 
-      if (error) {
-        console.warn('[Supabase CRUD] Erro ao aplicar patch isolado no checklist:', error.message);
-        return { success: false, error: error.message };
-      }
-
-      if (table === 'cards') {
-        client
-          .from('tasks')
+        // Envia EXCLUSIVAMENTE `checklist` e `updated_at` com guarda CAS (`eq('updated_at', serverUpdatedAt)`)
+        let updQuery = client
+          .from(table)
           .update({ checklist: nextChecklist, updated_at: nextUpdatedAt })
-          .eq('id', taskId)
-          .then(() => {}, () => {});
+          .eq('id', taskId);
+        if (serverUpdatedAt) {
+          updQuery = updQuery.eq('updated_at', serverUpdatedAt);
+        }
+        const { data, error } = await updQuery.select().maybeSingle();
+
+        if (error) {
+          lastError = error.message;
+          console.warn('[Supabase CRUD] Erro ao aplicar patch isolado no checklist:', error.message);
+          return { success: false, error: error.message };
+        }
+
+        // Outro usuário gravou outro item de checklist no mesmo milissegundo -> re-lê e aplica novamente!
+        if (!data && serverUpdatedAt && attempt < 2) {
+          continue;
+        }
+
+        if (table === 'cards') {
+          client
+            .from('tasks')
+            .update({ checklist: nextChecklist, updated_at: nextUpdatedAt })
+            .eq('id', taskId)
+            .then(() => {}, () => {});
+        }
+
+        const mapped = data ? this.mapRowToTask(data) : undefined;
+        return {
+          success: true,
+          task: mapped,
+          checklist: mapped?.checklist || nextChecklist,
+        };
       }
 
-      const mapped = data ? this.mapRowToTask(data) : undefined;
-      return {
-        success: true,
-        task: mapped,
-        checklist: mapped?.checklist || nextChecklist,
-      };
+      return { success: false, error: lastError || 'Conflito concorrente ao atualizar checklist.' };
     } catch (err: any) {
       console.error('[Supabase CRUD] Exceção ao aplicar patch no checklist:', err);
       return { success: false, error: err?.message || 'Erro ao atualizar checklist' };
@@ -3016,6 +3199,7 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 -- 2. Tabela de Perfis de Usuários (public.profiles)
 CREATE TABLE IF NOT EXISTS public.profiles (
   id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  workspace_id TEXT,
   nome TEXT NOT NULL,
   email TEXT NOT NULL,
   tipo TEXT NOT NULL DEFAULT 'membro' CHECK (tipo IN ('master', 'dono', 'administrador', 'producao', 'membro', 'visualizador')),
@@ -3023,8 +3207,11 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS workspace_id TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_profiles_email ON public.profiles(email);
 CREATE INDEX IF NOT EXISTS idx_profiles_nome ON public.profiles(nome);
+CREATE INDEX IF NOT EXISTS idx_profiles_workspace ON public.profiles(workspace_id);
 
 -- 3. Tabela de Espaços de Trabalho (workspaces)
 CREATE TABLE IF NOT EXISTS public.workspaces (
@@ -3034,8 +3221,13 @@ CREATE TABLE IF NOT EXISTS public.workspaces (
   description TEXT,
   logo_color TEXT DEFAULT '#173653',
   owner_id TEXT NOT NULL,
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW(),
+  version INTEGER DEFAULT 1
 );
+
+ALTER TABLE public.workspaces ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+ALTER TABLE public.workspaces ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
 
 -- 4. Tabela de Membros dos Espaços de Trabalho (workspace_members)
 CREATE TABLE IF NOT EXISTS public.workspace_members (
@@ -3060,8 +3252,13 @@ CREATE TABLE IF NOT EXISTS public.projects (
   columns JSONB DEFAULT '[]'::jsonb,
   member_ids JSONB DEFAULT '[]'::jsonb,
   is_archived BOOLEAN DEFAULT FALSE,
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW(),
+  version INTEGER DEFAULT 1
 );
+
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
 
 CREATE INDEX IF NOT EXISTS idx_projects_workspace ON public.projects(workspace_id);
 
@@ -3081,21 +3278,34 @@ CREATE TABLE IF NOT EXISTS public.cards (
   comments JSONB DEFAULT '[]'::jsonb,
   activities JSONB DEFAULT '[]'::jsonb,
   attachments JSONB DEFAULT '[]'::jsonb,
+  frame_color TEXT,
   ficha_tecnica JSONB DEFAULT NULL,
   production_records JSONB DEFAULT '[]'::jsonb,
   spreadsheet JSONB DEFAULT NULL,
   is_completed BOOLEAN DEFAULT FALSE,
   completed_at TIMESTAMPTZ,
+  is_in_stock BOOLEAN DEFAULT FALSE,
+  stocked_at TIMESTAMPTZ,
+  stocked_by_user_id TEXT,
+  stocked_by_user_name TEXT,
   is_archived BOOLEAN DEFAULT FALSE,
   archived_at TIMESTAMPTZ,
   order_index INTEGER DEFAULT 0,
   created_at TIMESTAMPTZ DEFAULT NOW(),
-  updated_at TIMESTAMPTZ DEFAULT NOW()
+  updated_at TIMESTAMPTZ DEFAULT NOW(),
+  version INTEGER DEFAULT 1
 );
 
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS frame_color TEXT;
 ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS ficha_tecnica JSONB DEFAULT NULL;
 ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS production_records JSONB DEFAULT '[]'::jsonb;
 ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS spreadsheet JSONB DEFAULT NULL;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS is_in_stock BOOLEAN DEFAULT FALSE;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS stocked_at TIMESTAMPTZ;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS stocked_by_user_id TEXT;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS stocked_by_user_name TEXT;
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+ALTER TABLE public.cards ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
 
 CREATE INDEX IF NOT EXISTS idx_cards_project ON public.cards(project_id);
 CREATE INDEX IF NOT EXISTS idx_cards_workspace ON public.cards(workspace_id);
@@ -3116,21 +3326,34 @@ CREATE TABLE IF NOT EXISTS public.tasks (
   comments JSONB DEFAULT '[]'::jsonb,
   activities JSONB DEFAULT '[]'::jsonb,
   attachments JSONB DEFAULT '[]'::jsonb,
+  frame_color TEXT,
   ficha_tecnica JSONB DEFAULT NULL,
   production_records JSONB DEFAULT '[]'::jsonb,
   spreadsheet JSONB DEFAULT NULL,
   is_completed BOOLEAN DEFAULT FALSE,
   completed_at TIMESTAMPTZ,
+  is_in_stock BOOLEAN DEFAULT FALSE,
+  stocked_at TIMESTAMPTZ,
+  stocked_by_user_id TEXT,
+  stocked_by_user_name TEXT,
   is_archived BOOLEAN DEFAULT FALSE,
   archived_at TIMESTAMPTZ,
   order_index INTEGER DEFAULT 0,
   created_at TIMESTAMPTZ DEFAULT NOW(),
-  updated_at TIMESTAMPTZ DEFAULT NOW()
+  updated_at TIMESTAMPTZ DEFAULT NOW(),
+  version INTEGER DEFAULT 1
 );
 
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS frame_color TEXT;
 ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS ficha_tecnica JSONB DEFAULT NULL;
 ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS production_records JSONB DEFAULT '[]'::jsonb;
 ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS spreadsheet JSONB DEFAULT NULL;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS is_in_stock BOOLEAN DEFAULT FALSE;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS stocked_at TIMESTAMPTZ;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS stocked_by_user_id TEXT;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS stocked_by_user_name TEXT;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
 
 CREATE TABLE IF NOT EXISTS public.tags (
   id TEXT PRIMARY KEY,
@@ -3236,7 +3459,7 @@ BEGIN
   CREATE POLICY "Stock withdrawal records all policy" ON public.stock_withdrawal_records FOR ALL USING (true) WITH CHECK (true);
 END $$;
 
--- 9. Função RPC atômica para edição concorrente de itens de checklist por ID
+-- 9. Função RPC atômica e idempotente para edição concorrente de itens de checklist por ID
 CREATE OR REPLACE FUNCTION public.patch_card_checklist_item(
   p_card_id TEXT,
   p_op TEXT,
@@ -3250,8 +3473,12 @@ DECLARE
   v_checklist JSONB;
   v_next JSONB;
   v_now TIMESTAMPTZ := COALESCE(p_updated_at, NOW());
+  v_bumped_at TIMESTAMPTZ;
+  v_exists BOOLEAN;
 BEGIN
-  SELECT COALESCE(checklist, '[]'::jsonb) INTO v_checklist
+  SELECT COALESCE(checklist, '[]'::jsonb),
+         GREATEST(NOW(), COALESCE(updated_at, NOW()) + interval '1 millisecond')
+    INTO v_checklist, v_bumped_at
   FROM public.cards
   WHERE id = p_card_id
   FOR UPDATE;
@@ -3261,14 +3488,33 @@ BEGIN
   END IF;
 
   IF p_op = 'add' THEN
-    v_next := v_checklist || jsonb_build_array(
-      jsonb_build_object(
-        'id', p_item_id,
-        'title', COALESCE(p_title, ''),
-        'isCompleted', COALESCE(p_is_completed, FALSE),
-        'updatedAt', v_now
-      )
-    );
+    SELECT EXISTS (
+      SELECT 1 FROM jsonb_array_elements(v_checklist) elem WHERE elem->>'id' = p_item_id
+    ) INTO v_exists;
+
+    IF v_exists THEN
+      SELECT COALESCE(jsonb_agg(
+        CASE
+          WHEN elem->>'id' = p_item_id THEN
+            elem || jsonb_build_object(
+              'title', COALESCE(p_title, elem->>'title'),
+              'isCompleted', COALESCE(p_is_completed, COALESCE((elem->>'isCompleted')::boolean, FALSE)),
+              'updatedAt', v_now
+            )
+          ELSE elem
+        END
+      ), '[]'::jsonb) INTO v_next
+      FROM jsonb_array_elements(v_checklist) elem;
+    ELSE
+      v_next := v_checklist || jsonb_build_array(
+        jsonb_build_object(
+          'id', p_item_id,
+          'title', COALESCE(p_title, ''),
+          'isCompleted', COALESCE(p_is_completed, FALSE),
+          'updatedAt', v_now
+        )
+      );
+    END IF;
   ELSIF p_op = 'delete' THEN
     SELECT COALESCE(jsonb_agg(elem), '[]'::jsonb) INTO v_next
     FROM jsonb_array_elements(v_checklist) elem
@@ -3302,16 +3548,31 @@ BEGIN
     v_next := v_checklist;
   END IF;
 
+  UPDATE public.tasks
+  SET checklist = v_next,
+      updated_at = v_bumped_at,
+      version = COALESCE(version, 1) + 1
+  WHERE id = p_card_id;
+
   RETURN QUERY
   UPDATE public.cards
   SET checklist = v_next,
-      updated_at = GREATEST(NOW(), COALESCE(updated_at, NOW()) + interval '1 millisecond')
+      updated_at = v_bumped_at,
+      version = COALESCE(version, 1) + 1
   WHERE id = p_card_id
   RETURNING *;
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
--- 10. Habilitar Supabase Realtime nas tabelas operacionais
+-- 10. Garantir REPLICA IDENTITY FULL (para DELETE filtrados no Realtime) e habilitar Supabase Realtime
+ALTER TABLE public.cards REPLICA IDENTITY FULL;
+ALTER TABLE public.tasks REPLICA IDENTITY FULL;
+ALTER TABLE public.projects REPLICA IDENTITY FULL;
+ALTER TABLE public.workspaces REPLICA IDENTITY FULL;
+ALTER TABLE public.workspace_members REPLICA IDENTITY FULL;
+ALTER TABLE public.profiles REPLICA IDENTITY FULL;
+ALTER TABLE public.stock_withdrawal_records REPLICA IDENTITY FULL;
+
 DO $$
 BEGIN
   ALTER PUBLICATION supabase_realtime ADD TABLE public.cards;

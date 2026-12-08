@@ -215,19 +215,66 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({ success: true, task: patchedTask, version });
     }
 
-    // Mutação parcial (campo a campo) com detecção de conflito por updatedAt
+    // Mutação parcial (campo a campo) com detecção de conflito por updatedAt/version
     if (body.taskPatch && body.taskPatch.id && body.taskPatch.updates) {
-      const { id: patchTaskId, updates: patchUpdates, expectedUpdatedAt, fallbackTask } = body.taskPatch;
+      const { id: patchTaskId, updates: patchUpdates, expectedUpdatedAt, baseTask, fallbackTask } = body.taskPatch;
       const existingIdx = (store.tasks || []).findIndex((t: any) => t?.id === patchTaskId);
       if (existingIdx !== -1) {
         const serverTask = store.tasks[existingIdx];
         const serverMs = Date.parse(serverTask.updatedAt || serverTask.createdAt || '') || 0;
         const expectedMs = expectedUpdatedAt ? Date.parse(expectedUpdatedAt) || 0 : 0;
         if (expectedMs > 0 && serverMs > expectedMs + 50) {
-          // Servidor já tem edição mais recente: prioriza dados mais novos do servidor
-          const conflictedFields = Object.keys(patchUpdates).filter(
-            (k) => k !== 'updatedAt' && k !== 'id' && JSON.stringify(serverTask[k]) !== JSON.stringify(patchUpdates[k])
-          );
+          // Reconciliação 3-way campo a campo:
+          // - Campos que NÃO mudaram no servidor desde `baseTask` são aplicados normalmente.
+          // - Conflitos no MESMO campo priorizam o valor mais recente do servidor.
+          const ignored = new Set(['id', 'updatedAt', 'version', 'createdAt', 'activities']);
+          const safeToApply: Record<string, any> = {};
+          const conflictedFields: string[] = [];
+
+          for (const key of Object.keys(patchUpdates)) {
+            if (ignored.has(key)) continue;
+            const localVal = patchUpdates[key];
+            if (localVal === undefined) continue;
+            const serverVal = serverTask[key];
+            if (JSON.stringify(serverVal) === JSON.stringify(localVal)) continue;
+
+            const hasBase = baseTask && typeof baseTask === 'object' && key in baseTask;
+            const serverChangedField = hasBase
+              ? JSON.stringify(baseTask[key]) !== JSON.stringify(serverVal)
+              : true;
+
+            if (!serverChangedField) {
+              safeToApply[key] = localVal;
+            } else if (key === 'checklist' && Array.isArray(localVal) && Array.isArray(serverVal)) {
+              const mergedChecklist = mergeChecklistsServer(serverVal, localVal);
+              if (JSON.stringify(mergedChecklist) !== JSON.stringify(serverVal)) {
+                safeToApply.checklist = mergedChecklist;
+              }
+              conflictedFields.push('checklist');
+            } else {
+              conflictedFields.push(key);
+            }
+          }
+
+          if (Object.keys(safeToApply).length > 0) {
+            const nextUpdatedAt = new Date(Math.max(Date.now(), serverMs + 1)).toISOString();
+            const mergedTask = {
+              ...serverTask,
+              ...safeToApply,
+              updatedAt: nextUpdatedAt,
+              version: (typeof serverTask.version === 'number' ? serverTask.version : 1) + 1,
+            };
+            store.tasks[existingIdx] = mergedTask;
+            const version = store.bumpVersion();
+            return res.status(200).json({
+              success: true,
+              conflict: conflictedFields.length > 0,
+              conflictedFields,
+              task: mergedTask,
+              version,
+            });
+          }
+
           return res.status(200).json({
             success: true,
             conflict: conflictedFields.length > 0,
@@ -244,6 +291,7 @@ export default async function handler(req: any, res: any) {
             ? { checklist: mergeChecklistsServer(serverTask.checklist, patchUpdates.checklist) }
             : {}),
           updatedAt: nextUpdatedAt,
+          version: (typeof serverTask.version === 'number' ? serverTask.version : 1) + 1,
         };
         store.tasks[existingIdx] = mergedTask;
         const version = store.bumpVersion();

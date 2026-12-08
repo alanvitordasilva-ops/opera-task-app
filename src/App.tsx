@@ -51,6 +51,8 @@ import {
   buildStockWithdrawalLog,
   mergeStockWithdrawalLogs,
   formatStockQty,
+  mergeProjectRecord,
+  dedupeColumnsById,
 } from './utils/helpers.ts';
 import { SplashScreen } from './components/SplashScreen.tsx';
 import { RegisterUserModal } from './components/RegisterUserModal.tsx';
@@ -801,10 +803,11 @@ export default function App() {
   useEffect(() => {
     RealtimeService.init();
 
-    // Sincronização de Tarefas (Cards) com respeito a exclusões e mesclagem segura
+    // Sincronização de Tarefas (Cards) com respeito a exclusões, reconciliação de conflitos e mesclagem segura
     const unsubTasks = RealtimeService.subscribe('tasks', (incomingTasks: Task[], meta) => {
       if (Array.isArray(incomingTasks)) {
         const action = String(meta?.action || '');
+        const isConflictReconcile = action === 'conflict_reconciled' && Boolean(meta?.targetId);
         // Apenas ações explicitamente destrutivas substituem a lista; reconciliações HTTP/nuvem sempre mesclam com tombstones
         const isAuthoritativeReplace =
           action.includes('delete') ||
@@ -823,11 +826,24 @@ export default function App() {
             !deletedWsIds.has(t.workspaceId)
         );
 
+        const reconciledTarget = isConflictReconcile
+          ? filteredIncoming.find((t) => t.id === meta?.targetId)
+          : undefined;
+
         let mergedSnapshot: Task[] = filteredIncoming;
         setTasks((prev) => {
-          const next = isAuthoritativeReplace
-            ? filteredIncoming
-            : mergeTaskLists(prev, filteredIncoming, deletedIds);
+          let next: Task[];
+          if (isAuthoritativeReplace) {
+            next = filteredIncoming;
+          } else if (reconciledTarget) {
+            // Substitui autoritativamente o card reconciliado pelo servidor (ignora otimista local mais antigo)
+            const exists = prev.some((t) => t.id === reconciledTarget.id);
+            next = exists
+              ? prev.map((t) => (t.id === reconciledTarget.id ? reconciledTarget : t))
+              : [reconciledTarget, ...prev];
+          } else {
+            next = mergeTaskLists(prev, filteredIncoming, deletedIds);
+          }
           mergedSnapshot = next;
           if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
           remoteSyncSkipRef.current.tasks = true;
@@ -844,6 +860,7 @@ export default function App() {
             return null;
           }
           const fresh =
+            (reconciledTarget && reconciledTarget.id === currentOpen.id ? reconciledTarget : undefined) ||
             mergedSnapshot.find((t) => t.id === currentOpen.id) ||
             filteredIncoming.find((t) => t.id === currentOpen.id);
           if (!fresh) return currentOpen;
@@ -854,23 +871,33 @@ export default function App() {
       }
     });
 
-    // Sincronização de Projetos e Quadros/Colunas (mesclagem não-destrutiva para jamais apagar quadros recém-criados)
+    // Sincronização de Projetos e Quadros/Colunas (idempotente, sem duplicação de colunas/boards e com reconciliação de conflito)
     const unsubProjects = RealtimeService.subscribe('projects', (incomingProjects: Project[], meta) => {
       if (Array.isArray(incomingProjects)) {
         const action = String(meta?.action || '');
+        const isConflictReconcile = action === 'conflict_reconciled' && Boolean(meta?.targetId);
         const isDestructiveProjectSync =
           (action.includes('delete') && !action.includes('column')) ||
           action.includes('reset') ||
           action.includes('replace');
         const deletedProjIds = new Set(getDeletedProjectIds());
         const deletedWsIds = new Set(getDeletedWorkspaceIds());
-        const sanitized = incomingProjects.filter(
-          (p) => p && p.id && !deletedProjIds.has(p.id) && !deletedWsIds.has(p.workspaceId)
-        );
+        const sanitized = incomingProjects
+          .filter((p) => p && p.id && !deletedProjIds.has(p.id) && !deletedWsIds.has(p.workspaceId))
+          .map((p) => ({ ...p, columns: dedupeColumnsById(p.columns) }));
+        const reconciledProject = isConflictReconcile
+          ? sanitized.find((p) => p.id === meta?.targetId)
+          : undefined;
+
         setProjects((prev) => {
           let next: Project[];
           if (isDestructiveProjectSync) {
             next = sanitized;
+          } else if (reconciledProject) {
+            const exists = prev.some((p) => p.id === reconciledProject.id);
+            next = exists
+              ? prev.map((p) => (p.id === reconciledProject.id ? reconciledProject : p))
+              : [...prev, reconciledProject];
           } else {
             const map = new Map<string, Project>();
             prev.forEach((p) => {
@@ -880,7 +907,7 @@ export default function App() {
             });
             sanitized.forEach((sp) => {
               const existing = map.get(sp.id);
-              map.set(sp.id, existing ? { ...existing, ...sp } : sp);
+              map.set(sp.id, existing ? mergeProjectRecord(existing, sp) : sp);
             });
             next = Array.from(map.values());
           }
@@ -1068,6 +1095,7 @@ export default function App() {
       unsubFichas();
       unsubStockWithdrawals();
       unsubConflict();
+      RealtimeService.cleanupSupabaseChannel();
     };
   }, []);
 

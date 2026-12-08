@@ -22,6 +22,8 @@ import {
   getDeletedWorkspaceIds,
   markWorkspaceDeleted,
   mergeProjectColumns,
+  mergeProjectRecord,
+  dedupeColumnsById,
   mergeActivityLists,
   mergeStockWithdrawalLogs,
 } from '../utils/helpers.ts';
@@ -113,6 +115,7 @@ class RealtimeServiceImpl {
   private lastHiddenAt = 0;
   private isInitialized = false;
   private lifecycleCleanups: Array<() => void> = [];
+  private recentPgSignatures: Map<string, number> = new Map();
 
   constructor() {
     this.clientId = `client_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
@@ -199,6 +202,12 @@ class RealtimeServiceImpl {
     if (state && state !== 'joined' && state !== 'joining') {
       return false;
     }
+    try {
+      const client: any = SupabaseService.getClient();
+      if (client?.realtime && typeof client.realtime.isConnected === 'function') {
+        if (!client.realtime.isConnected()) return false;
+      }
+    } catch {}
     return true;
   }
 
@@ -207,21 +216,36 @@ class RealtimeServiceImpl {
       clearTimeout(this.supabaseReconnectTimer);
       this.supabaseReconnectTimer = null;
     }
-    if (this.supabaseChannel) {
-      const ch = this.supabaseChannel;
-      this.supabaseChannel = null;
-      this.supabaseChannelName = null;
-      this.isSupabaseSubscribed = false;
-      try {
-        const client = SupabaseService.getClient();
-        if (client) {
-          client.removeChannel(ch);
-        } else if (typeof ch.unsubscribe === 'function') {
-          ch.unsubscribe();
+    const prevCh = this.supabaseChannel;
+    this.supabaseChannel = null;
+    this.supabaseChannelName = null;
+    this.isSupabaseSubscribed = false;
+
+    try {
+      const client: any = SupabaseService.getClient();
+      if (client) {
+        if (prevCh) {
+          client.removeChannel(prevCh);
         }
-      } catch (e) {
-        console.warn('[RealtimeService] Aviso ao remover canal Supabase:', e);
+        // Varre quaisquer canais órfãos `operatask-ws-*` (ex.: remount StrictMode ou troca rápida de workspace)
+        if (typeof client.getChannels === 'function') {
+          const allChannels = client.getChannels();
+          if (Array.isArray(allChannels)) {
+            allChannels.forEach((ch: any) => {
+              const topic = String(ch?.topic || ch?.subTopic || '');
+              if (topic.includes('operatask-ws-') && ch !== prevCh) {
+                try {
+                  client.removeChannel(ch);
+                } catch {}
+              }
+            });
+          }
+        }
+      } else if (prevCh && typeof prevCh.unsubscribe === 'function') {
+        prevCh.unsubscribe();
       }
+    } catch (e) {
+      console.warn('[RealtimeService] Aviso ao remover canal Supabase:', e);
     }
   }
 
@@ -306,7 +330,27 @@ class RealtimeServiceImpl {
       () => document.removeEventListener('resume', onMobileResume)
     );
 
-    // Suporte nativo ao AppState em wrappers mobile (Capacitor iOS/Android) sem exigir dependência extra
+    // Suporte a trocas de rede móvel (Wi-Fi <-> 4G/5G no Android Chrome / PWA)
+    try {
+      const netConn: any = (navigator as any)?.connection || (navigator as any)?.mozConnection || (navigator as any)?.webkitConnection;
+      if (netConn && typeof netConn.addEventListener === 'function') {
+        const onNetworkChange = () => {
+          if (typeof navigator === 'undefined' || navigator.onLine) {
+            setServerApiAvailable(true);
+            this.wsConsecutiveFailures = 0;
+            this.resyncOnActive(true);
+          }
+        };
+        netConn.addEventListener('change', onNetworkChange);
+        this.lifecycleCleanups.push(() => {
+          try {
+            netConn.removeEventListener('change', onNetworkChange);
+          } catch {}
+        });
+      }
+    } catch {}
+
+    // Suporte nativo ao AppState e Network em wrappers mobile (Capacitor iOS/Android) sem exigir dependência extra
     try {
       const capApp = (window as any)?.Capacitor?.Plugins?.App;
       if (capApp && typeof capApp.addListener === 'function') {
@@ -320,6 +364,26 @@ class RealtimeServiceImpl {
         });
         this.lifecycleCleanups.push(() => {
           Promise.resolve(handlePromise)
+            .then((h: any) => h?.remove?.())
+            .catch(() => {});
+        });
+      }
+      const capNetwork = (window as any)?.Capacitor?.Plugins?.Network;
+      if (capNetwork && typeof capNetwork.addListener === 'function') {
+        const netHandlePromise = capNetwork.addListener(
+          'networkStatusChange',
+          (status: { connected?: boolean }) => {
+            if (status?.connected) {
+              setServerApiAvailable(true);
+              this.wsConsecutiveFailures = 0;
+              this.resyncOnActive(true);
+            } else {
+              this.setStatus('offline');
+            }
+          }
+        );
+        this.lifecycleCleanups.push(() => {
+          Promise.resolve(netHandlePromise)
             .then((h: any) => h?.remove?.())
             .catch(() => {});
         });
@@ -414,6 +478,15 @@ class RealtimeServiceImpl {
     if (!SupabaseService.isConfigured()) return;
     try {
       const curWsId = this.activeWorkspaceId || StorageService.getCurrentWorkspace()?.id;
+      const curProjId = this.activeProjectId;
+
+      // 1. Prioriza o quadro ativo na tela para atualização instantânea ao retornar do background (iOS/Android)
+      if (curWsId && curProjId) {
+        const activeBoardTasks = await StorageService.fetchTasksCloud(curWsId, curProjId);
+        if (activeBoardTasks.success && Array.isArray(activeBoardTasks.tasks)) {
+          this.notifyEntityListeners('tasks', activeBoardTasks.tasks, { action: 'cloud_resync' });
+        }
+      }
 
       const wsRes = await StorageService.fetchWorkspacesCloud();
       if (wsRes.success && Array.isArray(wsRes.workspaces) && wsRes.workspaces.length > 0) {
@@ -421,7 +494,7 @@ class RealtimeServiceImpl {
       }
 
       if (curWsId) {
-        // Busca TODOS os quadros, cards e registros do workspace ativo para evitar descompasso entre boards
+        // 2. Convergência completa do workspace ativo (quadros, cards e registros de estoque)
         const [projRes, taskRes, stockLogRes] = await Promise.all([
           StorageService.fetchProjectsCloud(curWsId),
           StorageService.fetchTasksCloud(curWsId),
@@ -794,7 +867,7 @@ class RealtimeServiceImpl {
         )
         .on(
           'postgres_changes',
-          { event: '*', schema: 'public', table: 'profiles' },
+          { event: '*', schema: 'public', table: 'profiles', filter: wsFilter },
           (payload: any) => {
             this.handleSupabaseProfileChange(payload);
           }
@@ -871,6 +944,20 @@ class RealtimeServiceImpl {
       if (!rowData || !rowData.id) return;
 
       const rowId = String(rowData.id);
+      // Deduplica eventos espelhados recebidos simultaneamente de public.cards e public.tasks
+      const sig = `${eventType}:${rowId}:${rowData.updated_at || ''}:${rowData.version ?? ''}`;
+      const now = Date.now();
+      const prevSigAt = this.recentPgSignatures.get(sig);
+      if (prevSigAt && now - prevSigAt < 1500) {
+        return;
+      }
+      this.recentPgSignatures.set(sig, now);
+      if (this.recentPgSignatures.size > 150) {
+        this.recentPgSignatures.forEach((ts, key) => {
+          if (now - ts > 3000) this.recentPgSignatures.delete(key);
+        });
+      }
+
       const currentTasks: any[] = StorageService.getTasks();
 
       let nextTasks: any[];
@@ -928,10 +1015,13 @@ class RealtimeServiceImpl {
         const existingIdx = currentProjects.findIndex((p: any) => p && p.id === mapped.id);
         if (existingIdx !== -1) {
           nextProjects = currentProjects.map((p: any, idx: number) =>
-            idx === existingIdx ? { ...p, ...mapped } : p
+            idx === existingIdx ? mergeProjectRecord(p, mapped) : p
           );
         } else {
-          nextProjects = [...currentProjects, mapped];
+          nextProjects = [
+            ...currentProjects,
+            { ...mapped, columns: dedupeColumnsById(mapped.columns) },
+          ];
         }
       }
 
@@ -1173,7 +1263,24 @@ class RealtimeServiceImpl {
     ) {
       const deletedIds = getDeletedTaskIds();
       const deletedSet = new Set(deletedIds);
-      if (action === 'delete_task' && meta?.targetId) {
+      if (action === 'conflict_reconciled' && meta?.targetId) {
+        const targetTask = data.find((t: any) => t && t.id === meta.targetId);
+        try {
+          const existingRaw = localStorage.getItem(storageKey);
+          const existingArr = existingRaw ? JSON.parse(existingRaw) : [];
+          if (targetTask && Array.isArray(existingArr) && existingArr.length > 0) {
+            const exists = existingArr.some((t: any) => t?.id === meta.targetId);
+            resolvedData = (exists
+              ? existingArr.map((t: any) => (t?.id === meta.targetId ? targetTask : t))
+              : [targetTask, ...existingArr]
+            ).filter((t: any) => t && t.id && !deletedSet.has(t.id));
+          } else {
+            resolvedData = data.filter((t: any) => t && t.id && !deletedSet.has(t.id));
+          }
+        } catch {
+          resolvedData = data.filter((t: any) => t && t.id && !deletedSet.has(t.id));
+        }
+      } else if (action === 'delete_task' && meta?.targetId) {
         try {
           const existingRaw = localStorage.getItem(storageKey);
           const existingArr = existingRaw ? JSON.parse(existingRaw) : [];
@@ -1271,7 +1378,29 @@ class RealtimeServiceImpl {
         action.includes('reset') ||
         action.includes('replace');
 
-      if (isProjectDeleteById && meta?.targetId) {
+      if (action === 'conflict_reconciled' && meta?.targetId) {
+        const targetProj = data.find((p: any) => p && p.id === meta.targetId);
+        try {
+          const existingRaw = localStorage.getItem(storageKey);
+          const existingArr = existingRaw ? JSON.parse(existingRaw) : [];
+          if (targetProj && Array.isArray(existingArr) && existingArr.length > 0) {
+            const sanitizedTarget = { ...targetProj, columns: dedupeColumnsById(targetProj.columns) };
+            const exists = existingArr.some((p: any) => p?.id === meta.targetId);
+            resolvedData = (exists
+              ? existingArr.map((p: any) => (p?.id === meta.targetId ? sanitizedTarget : p))
+              : [...existingArr, sanitizedTarget]
+            ).filter((p: any) => p?.id && !deletedProjSet.has(p.id) && !deletedWsSet.has(p.workspaceId));
+          } else {
+            resolvedData = data.filter(
+              (p: any) => p?.id && !deletedProjSet.has(p.id) && !deletedWsSet.has(p.workspaceId)
+            );
+          }
+        } catch {
+          resolvedData = data.filter(
+            (p: any) => p?.id && !deletedProjSet.has(p.id) && !deletedWsSet.has(p.workspaceId)
+          );
+        }
+      } else if (isProjectDeleteById && meta?.targetId) {
         try {
           const existingRaw = localStorage.getItem(storageKey);
           const existingArr = existingRaw ? JSON.parse(existingRaw) : [];
@@ -1318,20 +1447,34 @@ class RealtimeServiceImpl {
               }
               const prev = map.get(incoming.id);
               if (prev) {
-                const resolvedCols =
-                  isAuthoritativeProjectAction && Array.isArray(incoming.columns)
-                    ? incoming.columns
-                    : mergeProjectColumns(prev.columns, incoming.columns, incoming.id, localTasksForCols);
-                map.set(incoming.id, { ...prev, ...incoming, columns: resolvedCols });
+                if (isAuthoritativeProjectAction && Array.isArray(incoming.columns)) {
+                  const mergedProj = mergeProjectRecord(prev, {
+                    ...incoming,
+                    columns: dedupeColumnsById(incoming.columns),
+                  });
+                  map.set(incoming.id, {
+                    ...mergedProj,
+                    columns: dedupeColumnsById(incoming.columns),
+                  });
+                } else {
+                  const resolvedCols = mergeProjectColumns(
+                    prev.columns,
+                    incoming.columns,
+                    incoming.id,
+                    localTasksForCols
+                  );
+                  const mergedProj = mergeProjectRecord(prev, incoming);
+                  map.set(incoming.id, { ...mergedProj, columns: dedupeColumnsById(resolvedCols) });
+                }
               } else {
-                map.set(incoming.id, incoming);
+                map.set(incoming.id, { ...incoming, columns: dedupeColumnsById(incoming.columns) });
               }
             });
             resolvedData = Array.from(map.values());
           } else {
-            resolvedData = data.filter(
-              (p: any) => p?.id && !deletedProjSet.has(p.id) && !deletedWsSet.has(p.workspaceId)
-            );
+            resolvedData = data
+              .filter((p: any) => p?.id && !deletedProjSet.has(p.id) && !deletedWsSet.has(p.workspaceId))
+              .map((p: any) => ({ ...p, columns: dedupeColumnsById(p.columns) }));
           }
         } catch {}
       }

@@ -1255,7 +1255,15 @@ export function mergeTaskRecord(existing: Task, incoming: Task): Task {
 
   const existingTs = parseTs(existing);
   const incomingTs = parseTs(incoming);
-  const incomingIsNewer = incomingTs >= existingTs;
+  const existingVer = typeof existing.version === 'number' ? existing.version : 0;
+  const incomingVer = typeof incoming.version === 'number' ? incoming.version : 0;
+
+  let incomingIsNewer: boolean;
+  if (incomingVer > 0 && existingVer > 0 && incomingVer !== existingVer) {
+    incomingIsNewer = incomingVer > existingVer;
+  } else {
+    incomingIsNewer = incomingTs >= existingTs;
+  }
 
   const winner = incomingIsNewer ? { ...existing, ...incoming } : { ...incoming, ...existing };
 
@@ -1312,6 +1320,133 @@ export function mergeTaskRecord(existing: Task, incoming: Task): Task {
   }
 
   return winner;
+}
+
+/**
+ * Deduplica colunas de um quadro estritamente pelo `id` para garantir idempotência
+ * em eventos INSERT/UPDATE do Realtime e evitar colunas duplicadas na interface.
+ */
+export function dedupeColumnsById<T extends { id: string; order?: number }>(columns?: T[] | null): T[] {
+  if (!Array.isArray(columns)) return [];
+  const map = new Map<string, T>();
+  for (const col of columns) {
+    if (!col || !col.id) continue;
+    const prev = map.get(col.id);
+    map.set(col.id, prev ? { ...prev, ...col } : col);
+  }
+  return Array.from(map.values());
+}
+
+/**
+ * Mescla duas versões do mesmo quadro/projeto de forma idempotente respeitando
+ * `version` e `updatedAt`, garantindo que colunas nunca sejam duplicadas.
+ */
+export function mergeProjectRecord(existing: Project, incoming: Project): Project {
+  const parseTs = (p?: Partial<Project>): number => {
+    if (!p) return 0;
+    const raw = p.updatedAt || p.createdAt;
+    if (!raw) return 0;
+    const ts = Date.parse(raw);
+    return Number.isNaN(ts) ? 0 : ts;
+  };
+
+  const existingTs = parseTs(existing);
+  const incomingTs = parseTs(incoming);
+  const existingVer = typeof existing.version === 'number' ? existing.version : 0;
+  const incomingVer = typeof incoming.version === 'number' ? incoming.version : 0;
+
+  let incomingIsNewer: boolean;
+  if (incomingVer > 0 && existingVer > 0 && incomingVer !== existingVer) {
+    incomingIsNewer = incomingVer > existingVer;
+  } else {
+    incomingIsNewer = incomingTs >= existingTs;
+  }
+
+  const winner = incomingIsNewer ? { ...existing, ...incoming } : { ...incoming, ...existing };
+  winner.columns = dedupeColumnsById(winner.columns);
+  return winner;
+}
+
+const PROJECT_FIELD_LABELS: Record<string, string> = {
+  name: 'nome do quadro',
+  description: 'descrição',
+  color: 'cor',
+  icon: 'ícone',
+  columns: 'colunas',
+  memberIds: 'membros',
+  isArchived: 'arquivamento',
+};
+
+export function getProjectFieldLabel(field: string): string {
+  return PROJECT_FIELD_LABELS[field] || field;
+}
+
+/**
+ * Reconcilia uma atualização parcial local de projeto/quadro com a versão mais recente do servidor:
+ * - Campos alterados localmente que NÃO mudaram no servidor desde `baseProject` são aplicados normalmente.
+ * - Em conflito no mesmo campo, prioriza o dado mais recente do servidor e registra em `conflictedFields`.
+ */
+export function reconcileProjectUpdateWithServer(
+  localUpdates: Partial<Project>,
+  serverProject: Project,
+  baseProject?: Partial<Project> | null
+): {
+  safeUpdatesToApply: Partial<Project>;
+  conflictedFields: string[];
+  authoritativeProject: Project;
+} {
+  const safeUpdatesToApply: Partial<Project> = {};
+  const conflictedFields: string[] = [];
+  const ignoredKeys = new Set(['id', 'updatedAt', 'version', 'createdAt', 'workspaceId', 'tenantId']);
+  const keys = Object.keys(localUpdates) as Array<keyof Project>;
+
+  for (const key of keys) {
+    if (ignoredKeys.has(String(key))) continue;
+    const localVal = localUpdates[key];
+    if (localVal === undefined) continue;
+
+    const serverVal = serverProject[key];
+    const baseVal = baseProject ? baseProject[key] : undefined;
+
+    const sameAsServer =
+      localVal === serverVal ||
+      (typeof localVal === 'object' &&
+        typeof serverVal === 'object' &&
+        JSON.stringify(localVal) === JSON.stringify(serverVal));
+
+    if (sameAsServer) continue;
+
+    const serverChangedThisField =
+      baseProject !== undefined && baseProject !== null
+        ? !(
+            baseVal === serverVal ||
+            (typeof baseVal === 'object' &&
+              typeof serverVal === 'object' &&
+              JSON.stringify(baseVal) === JSON.stringify(serverVal))
+          )
+        : true;
+
+    if (!serverChangedThisField) {
+      (safeUpdatesToApply as any)[key] =
+        key === 'columns' && Array.isArray(localVal) ? dedupeColumnsById(localVal as any) : localVal;
+    } else {
+      conflictedFields.push(String(key));
+    }
+  }
+
+  const authoritativeProject: Project = {
+    ...serverProject,
+    ...safeUpdatesToApply,
+    columns: dedupeColumnsById(
+      (safeUpdatesToApply.columns || serverProject.columns) as Project['columns']
+    ),
+  };
+
+  return {
+    safeUpdatesToApply,
+    conflictedFields,
+    authoritativeProject,
+  };
 }
 
 const TASK_FIELD_LABELS: Record<string, string> = {
