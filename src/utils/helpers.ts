@@ -1358,8 +1358,12 @@ export function mergeProjectRecord(existing: Project, incoming: Project): Projec
   let incomingIsNewer: boolean;
   if (incomingVer > 0 && existingVer > 0 && incomingVer !== existingVer) {
     incomingIsNewer = incomingVer > existingVer;
+  } else if (incomingTs !== existingTs) {
+    incomingIsNewer = incomingTs > existingTs;
+  } else if (existingVer !== incomingVer) {
+    incomingIsNewer = incomingVer > existingVer;
   } else {
-    incomingIsNewer = incomingTs >= existingTs;
+    incomingIsNewer = true;
   }
 
   const winner = incomingIsNewer ? { ...existing, ...incoming } : { ...incoming, ...existing };
@@ -1382,8 +1386,108 @@ export function getProjectFieldLabel(field: string): string {
 }
 
 /**
+ * Reconciliação 3-way coluna por coluna (por ID) para que arquivar, restaurar,
+ * renomear, adicionar ou remover uma coluna nunca seja descartado por edição
+ * concorrente em outra coluna do mesmo projeto.
+ */
+function reconcileProjectColumns3Way(
+  localCols: Project['columns'],
+  serverCols: Project['columns'],
+  baseCols?: Project['columns'] | null
+): { mergedColumns: Project['columns']; changedVsServer: boolean; hadConflict: boolean } {
+  const safeLocal = dedupeColumnsById(localCols);
+  const safeServer = dedupeColumnsById(serverCols);
+  const safeBase = Array.isArray(baseCols) ? dedupeColumnsById(baseCols) : null;
+
+  if (!safeBase) {
+    // Sem base para comparação 3-way: preserva o servidor em conflito
+    return {
+      mergedColumns: safeServer,
+      changedVsServer: false,
+      hadConflict: JSON.stringify(safeLocal) !== JSON.stringify(safeServer),
+    };
+  }
+
+  const baseMap = new Map(safeBase.map((c) => [c.id, c]));
+  const localMap = new Map(safeLocal.map((c) => [c.id, c]));
+  const serverMap = new Map(safeServer.map((c) => [c.id, c]));
+
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  for (const col of safeLocal) {
+    if (!seen.has(col.id)) {
+      seen.add(col.id);
+      orderedIds.push(col.id);
+    }
+  }
+  for (const col of safeServer) {
+    if (!seen.has(col.id)) {
+      seen.add(col.id);
+      orderedIds.push(col.id);
+    }
+  }
+
+  let hadConflict = false;
+  const result: Project['columns'] = [];
+
+  for (const id of orderedIds) {
+    const baseCol = baseMap.get(id);
+    const localCol = localMap.get(id);
+    const serverCol = serverMap.get(id);
+
+    const eq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+    if (localCol && serverCol) {
+      if (eq(localCol, serverCol)) {
+        result.push(serverCol);
+      } else {
+        const localChanged = !baseCol || !eq(baseCol, localCol);
+        const serverChanged = !baseCol || !eq(baseCol, serverCol);
+        if (localChanged && !serverChanged) {
+          result.push(localCol);
+        } else if (!localChanged && serverChanged) {
+          result.push(serverCol);
+        } else {
+          // Ambos editaram a mesma coluna de formas diferentes -> prioriza servidor
+          hadConflict = true;
+          result.push(serverCol);
+        }
+      }
+    } else if (localCol && !serverCol) {
+      if (!baseCol) {
+        // Coluna recém-adicionada localmente
+        result.push(localCol);
+      } else if (!eq(baseCol, localCol)) {
+        // Excluída no servidor enquanto editada localmente -> prioriza exclusão do servidor
+        hadConflict = true;
+      }
+      // Caso contrário, excluída no servidor e intocada localmente -> omite
+    } else if (!localCol && serverCol) {
+      if (!baseCol) {
+        // Coluna recém-adicionada no servidor
+        result.push(serverCol);
+      } else if (eq(baseCol, serverCol)) {
+        // Excluída localmente e intocada no servidor -> mantém exclusão local
+      } else {
+        // Excluída localmente enquanto editada no servidor -> prioriza servidor
+        hadConflict = true;
+        result.push(serverCol);
+      }
+    }
+  }
+
+  const deduped = dedupeColumnsById(result);
+  return {
+    mergedColumns: deduped,
+    changedVsServer: JSON.stringify(deduped) !== JSON.stringify(safeServer),
+    hadConflict,
+  };
+}
+
+/**
  * Reconcilia uma atualização parcial local de projeto/quadro com a versão mais recente do servidor:
  * - Campos alterados localmente que NÃO mudaram no servidor desde `baseProject` são aplicados normalmente.
+ * - Para `columns`, faz mesclagem 3-way por ID de coluna (preservando arquivamento/restauração/edição isolada).
  * - Em conflito no mesmo campo, prioriza o dado mais recente do servidor e registra em `conflictedFields`.
  */
 export function reconcileProjectUpdateWithServer(
@@ -1416,6 +1520,21 @@ export function reconcileProjectUpdateWithServer(
 
     if (sameAsServer) continue;
 
+    if (key === 'columns' && Array.isArray(localVal)) {
+      const colRec = reconcileProjectColumns3Way(
+        localVal as Project['columns'],
+        serverProject.columns || [],
+        (baseVal as Project['columns'] | undefined) || null
+      );
+      if (colRec.changedVsServer) {
+        safeUpdatesToApply.columns = colRec.mergedColumns;
+      }
+      if (colRec.hadConflict) {
+        conflictedFields.push('columns');
+      }
+      continue;
+    }
+
     const serverChangedThisField =
       baseProject !== undefined && baseProject !== null
         ? !(
@@ -1427,8 +1546,7 @@ export function reconcileProjectUpdateWithServer(
         : true;
 
     if (!serverChangedThisField) {
-      (safeUpdatesToApply as any)[key] =
-        key === 'columns' && Array.isArray(localVal) ? dedupeColumnsById(localVal as any) : localVal;
+      (safeUpdatesToApply as any)[key] = localVal;
     } else {
       conflictedFields.push(String(key));
     }

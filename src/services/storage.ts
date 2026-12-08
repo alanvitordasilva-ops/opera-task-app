@@ -48,6 +48,7 @@ import {
   getTaskFieldLabel,
   getProjectFieldLabel,
   dedupeColumnsById,
+  mergeProjectRecord,
 } from '../utils/helpers.ts';
 
 const STORAGE_KEYS = {
@@ -559,6 +560,7 @@ interface PendingSyncOp {
 }
 
 let isFlushingPendingQueue = false;
+const inFlightProjectMutations = new Map<string, number>();
 
 function readPendingSyncQueue(): PendingSyncOp[] {
   if (typeof window === 'undefined') return [];
@@ -1889,20 +1891,48 @@ export const StorageService = {
             }
           });
 
-          // Mescla projetos da nuvem preservando colunas locais caso a nuvem venha vazia ou sem coluna recém-duplicada
+          // Evita que leituras de nuvem em voo sobrescrevam arquivamentos/edições locais ainda sendo gravadas
+          const nowMs = Date.now();
+          inFlightProjectMutations.forEach((startedAt, pid) => {
+            if (nowMs - startedAt > 15000) inFlightProjectMutations.delete(pid);
+          });
+          const pendingProjIds = new Set(
+            readPendingSyncQueue()
+              .filter((op) => op.type === 'update_project' || op.type === 'create_project')
+              .map((op) => op.id)
+          );
+
+          // Mescla projetos da nuvem respeitando timestamp/versão e preservando mutações locais em andamento
           const localTasksForCols = this.getTasks();
           validCloudProjects.forEach((cp) => {
             const prev = projMap.get(cp.id);
             if (prev) {
-              const resolvedCols = mergeProjectColumns(
-                prev.columns,
-                cp.columns,
-                cp.id,
-                localTasksForCols
-              );
-              projMap.set(cp.id, { ...prev, ...cp, columns: resolvedCols });
+              if (inFlightProjectMutations.has(cp.id) || pendingProjIds.has(cp.id)) {
+                return;
+              }
+              const mergedProj = mergeProjectRecord(prev, cp);
+              const prevTs = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
+              const cpTs = Date.parse(cp.updatedAt || cp.createdAt || '') || 0;
+              const prevVer = typeof prev.version === 'number' ? prev.version : 0;
+              const cpVer = typeof cp.version === 'number' ? cp.version : 0;
+              const prevIsStrictlyNewer =
+                (prevVer > 0 && cpVer > 0 && prevVer > cpVer) ||
+                prevTs > cpTs ||
+                (prevTs === cpTs && prevVer > cpVer);
+
+              if (prevIsStrictlyNewer) {
+                projMap.set(cp.id, { ...mergedProj, columns: dedupeColumnsById(prev.columns) });
+              } else {
+                const resolvedCols = mergeProjectColumns(
+                  prev.columns,
+                  cp.columns,
+                  cp.id,
+                  localTasksForCols
+                );
+                projMap.set(cp.id, { ...mergedProj, columns: dedupeColumnsById(resolvedCols) });
+              }
             } else {
-              projMap.set(cp.id, cp);
+              projMap.set(cp.id, { ...cp, columns: dedupeColumnsById(cp.columns) });
             }
           });
 
@@ -2223,10 +2253,12 @@ export const StorageService = {
   async updateProjectAsync(
     projectId: string,
     updates: Partial<Project>,
-    action: string = 'update_project'
+    action: string = 'update_project',
+    options?: { baseProject?: Project; updatedAt?: string; version?: number }
   ): Promise<{ success: boolean; project?: Project; conflict?: boolean; error?: string }> {
     const current = this.getProjects();
-    const existingProject = current.find((p) => p.id === projectId);
+    const existingLocal = current.find((p) => p.id === projectId);
+    const existingProject = options?.baseProject || existingLocal;
     const sanitizedUpdates: Partial<Project> = {
       ...updates,
       ...(Array.isArray(updates.columns) ? { columns: dedupeColumnsById(updates.columns) } : {}),
@@ -2247,9 +2279,15 @@ export const StorageService = {
       return { success: true, project: existingProject };
     }
 
-    const nowIso = getMonotonicIsoTimestamp(existingProject?.updatedAt, existingProject?.createdAt);
+    const nowIso =
+      options?.updatedAt ||
+      getMonotonicIsoTimestamp(existingProject?.updatedAt, existingProject?.createdAt);
     const nextVersion =
-      typeof existingProject?.version === 'number' ? existingProject.version + 1 : 2;
+      typeof options?.version === 'number'
+        ? options.version
+        : typeof existingProject?.version === 'number'
+        ? existingProject.version + 1
+        : 2;
     const nextList = current.map((p) =>
       p.id === projectId
         ? { ...p, ...minimalUpdates, updatedAt: nowIso, version: nextVersion }
@@ -2289,6 +2327,7 @@ export const StorageService = {
     }
 
     if (SupabaseService.isConfigured()) {
+      inFlightProjectMutations.set(projectId, Date.now());
       try {
         const parentWorkspace = updatedProject
           ? this.getWorkspaces().find((w) => w.id === updatedProject.workspaceId)
@@ -2306,9 +2345,24 @@ export const StorageService = {
         );
 
         if (cloudRes.success && cloudRes.project) {
+          // Garante que updatedAt/version nunca regridam caso a tabela ainda não tenha essas colunas
+          const serverProj: Project = cloudRes.conflict
+            ? cloudRes.project
+            : {
+                ...cloudRes.project,
+                updatedAt:
+                  (Date.parse(cloudRes.project.updatedAt || '') || 0) >= (Date.parse(nowIso) || 0)
+                    ? cloudRes.project.updatedAt
+                    : nowIso,
+                version: Math.max(
+                  typeof cloudRes.project.version === 'number' ? cloudRes.project.version : 0,
+                  nextVersion
+                ),
+              };
+
           const latestProjects = this.getProjects();
           const reconciledList = latestProjects.map((p) =>
-            p.id === projectId ? cloudRes.project! : p
+            p.id === projectId ? serverProj : p
           );
           localStorage.setItem(STORAGE_KEYS.PROJECTS, JSON.stringify(reconciledList));
           writeIndexedDB(STORAGE_KEYS.PROJECTS, reconciledList).catch(() => {});
@@ -2323,18 +2377,18 @@ export const StorageService = {
             RealtimeService.emitConflict({
               entity: 'project',
               entityId: projectId,
-              entityTitle: cloudRes.project.name,
+              entityTitle: serverProj.name,
               conflictedFields: fieldsList,
               resolvedAt: new Date().toISOString(),
               message: labels
-                ? `Quadro "${cloudRes.project.name}" atualizado com a edição mais recente (${labels}).`
-                : `Quadro "${cloudRes.project.name}" atualizado com a versão mais recente da equipe.`,
+                ? `Quadro "${serverProj.name}" atualizado com a edição mais recente (${labels}).`
+                : `Quadro "${serverProj.name}" atualizado com a versão mais recente da equipe.`,
             });
           }
 
           return {
             success: true,
-            project: cloudRes.project,
+            project: serverProj,
             conflict: cloudRes.conflict,
           };
         }
@@ -2345,6 +2399,8 @@ export const StorageService = {
       } catch (e: any) {
         enqueuePendingSync({ type: 'update_project', id: projectId, payload: { updates: minimalUpdates } });
         console.warn('[StorageService] Falha ao atualizar projeto no Supabase:', e);
+      } finally {
+        inFlightProjectMutations.delete(projectId);
       }
     }
 

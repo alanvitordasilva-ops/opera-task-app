@@ -1110,9 +1110,17 @@ export class SupabaseService {
         const { data, error, matched } = await runSafeProjectUpdate(rowPayload, guardTs);
 
         if (!error && matched) {
+          const mapped = data ? this.mapRowToProject(data) : undefined;
+          const normalizedReturned = mapped
+            ? {
+                ...mapped,
+                updatedAt: data?.updated_at || nextUpdatedAt,
+                version: typeof data?.version === 'number' ? data.version : nextVersion,
+              }
+            : undefined;
           return {
             success: true,
-            project: data ? this.mapRowToProject(data) : undefined,
+            project: normalizedReturned,
             conflict: conflictDetected,
             conflictedFields,
           };

@@ -1239,6 +1239,7 @@ class RealtimeServiceImpl {
     const isAuthoritativeProjectAction =
       isDestructiveAction ||
       action === 'update_project' ||
+      action === 'archive_project' ||
       action === 'delete_column' ||
       action === 'archive_column' ||
       action === 'reorder_columns' ||
@@ -1447,11 +1448,23 @@ class RealtimeServiceImpl {
               }
               const prev = map.get(incoming.id);
               if (prev) {
-                if (isAuthoritativeProjectAction && Array.isArray(incoming.columns)) {
-                  const mergedProj = mergeProjectRecord(prev, {
-                    ...incoming,
-                    columns: dedupeColumnsById(incoming.columns),
-                  });
+                const mergedProj = mergeProjectRecord(prev, {
+                  ...incoming,
+                  columns: dedupeColumnsById(incoming.columns),
+                });
+                const prevTs = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
+                const incTs = Date.parse(incoming.updatedAt || incoming.createdAt || '') || 0;
+                const prevVer = typeof prev.version === 'number' ? prev.version : 0;
+                const incVer = typeof incoming.version === 'number' ? incoming.version : 0;
+                const prevIsStrictlyNewer =
+                  (prevVer > 0 && incVer > 0 && prevVer > incVer) ||
+                  (prevTs > incTs) ||
+                  (prevTs === incTs && prevVer > incVer);
+
+                if (prevIsStrictlyNewer) {
+                  // Preserva estado local mais recente (ex.: arquivamento/restauração recém-aplicado)
+                  map.set(incoming.id, { ...mergedProj, columns: dedupeColumnsById(prev.columns) });
+                } else if (isAuthoritativeProjectAction && Array.isArray(incoming.columns)) {
                   map.set(incoming.id, {
                     ...mergedProj,
                     columns: dedupeColumnsById(incoming.columns),
@@ -1463,7 +1476,6 @@ class RealtimeServiceImpl {
                     incoming.id,
                     localTasksForCols
                   );
-                  const mergedProj = mergeProjectRecord(prev, incoming);
                   map.set(incoming.id, { ...mergedProj, columns: dedupeColumnsById(resolvedCols) });
                 }
               } else {

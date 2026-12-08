@@ -339,8 +339,11 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => onArchiveProject(projectToEdit.id, !projectToEdit.isArchived)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                    onClick={() => {
+                      onArchiveProject(projectToEdit.id, !projectToEdit.isArchived);
+                      onClose();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                   >
                     {projectToEdit.isArchived ? (
                       <>

@@ -673,7 +673,7 @@ export default function App() {
             storedAll.forEach((sp) => {
               if (sp?.id && !deletedProjSet.has(sp.id) && !deletedWsSet.has(sp.workspaceId)) {
                 const existing = map.get(sp.id);
-                map.set(sp.id, existing ? { ...existing, ...sp } : sp);
+                map.set(sp.id, existing ? mergeProjectRecord(existing, sp) : sp);
               }
             });
             const next = Array.from(map.values());
@@ -3372,14 +3372,34 @@ export default function App() {
         return;
       }
 
+      const prevBase = existingProj;
+      const baseTs = Math.max(
+        Date.parse(prevBase?.updatedAt || '') || 0,
+        Date.parse(prevBase?.createdAt || '') || 0
+      );
+      const nextUpdatedAt = new Date(Math.max(Date.now(), baseTs + 1)).toISOString();
+      const nextVersion = typeof prevBase?.version === 'number' ? prevBase.version + 1 : 2;
+
+      remoteSyncSkipRef.current.projects = true;
       setProjects((prev) =>
         prev.map((p) =>
           p.id === projectData.id
-            ? { ...p, ...partialProjectDiff, updatedAt: new Date().toISOString() }
+            ? { ...p, ...partialProjectDiff, updatedAt: nextUpdatedAt, version: nextVersion }
             : p
         )
       );
-      StorageService.updateProjectAsync(projectData.id, partialProjectDiff, 'update_project');
+      StorageService.updateProjectAsync(projectData.id, partialProjectDiff, 'update_project', {
+        baseProject: prevBase,
+        updatedAt: nextUpdatedAt,
+        version: nextVersion,
+      }).then((res) => {
+        if (res?.success && res.project && !res.conflict) {
+          remoteSyncSkipRef.current.projects = true;
+          setProjects((prev) =>
+            prev.map((p) => (p.id === res.project!.id ? mergeProjectRecord(p, res.project!) : p))
+          );
+        }
+      });
       recordActivity(
         `atualizou o projeto "${partialProjectDiff.name || existingProj?.name || 'Projeto'}"`,
         undefined,
@@ -3559,19 +3579,40 @@ export default function App() {
       }
     }
 
-    // Atualiza quadros/colunas do projeto
+    // Atualiza quadros/colunas do projeto preservando timestamp/versão monotônicos
     const updatedColumns = remainingCols.map((c, idx) => ({ ...c, order: idx }));
+    const delBaseTs = Math.max(
+      Date.parse(targetProj.updatedAt || '') || 0,
+      Date.parse(targetProj.createdAt || '') || 0
+    );
+    const delUpdatedAt = new Date(Math.max(Date.now(), delBaseTs + 1)).toISOString();
+    const delVersion = typeof targetProj.version === 'number' ? targetProj.version + 1 : 2;
+
+    remoteSyncSkipRef.current.projects = true;
     setProjects((prev) =>
       prev.map((p) =>
         p.id === targetProj.id
           ? {
               ...p,
               columns: updatedColumns,
+              updatedAt: delUpdatedAt,
+              version: delVersion,
             }
           : p
       )
     );
-    StorageService.updateProjectAsync(targetProj.id, { columns: updatedColumns }, 'delete_column');
+    StorageService.updateProjectAsync(targetProj.id, { columns: updatedColumns }, 'delete_column', {
+      baseProject: targetProj,
+      updatedAt: delUpdatedAt,
+      version: delVersion,
+    }).then((res) => {
+      if (res?.success && res.project && !res.conflict) {
+        remoteSyncSkipRef.current.projects = true;
+        setProjects((prev) =>
+          prev.map((p) => (p.id === res.project!.id ? mergeProjectRecord(p, res.project!) : p))
+        );
+      }
+    });
 
     recordActivity(
       `excluiu o quadro "${deletedCol?.title || 'Quadro'}" do projeto "${targetProj.name}"`,
@@ -3761,10 +3802,33 @@ export default function App() {
       order: idx,
     }));
 
-    setProjects((prev) =>
-      prev.map((p) => (p.id === activeProject.id ? { ...p, columns: updatedColumns } : p))
+    const reorderBaseTs = Math.max(
+      Date.parse(activeProject.updatedAt || '') || 0,
+      Date.parse(activeProject.createdAt || '') || 0
     );
-    StorageService.updateProjectAsync(activeProject.id, { columns: updatedColumns }, 'reorder_columns');
+    const reorderUpdatedAt = new Date(Math.max(Date.now(), reorderBaseTs + 1)).toISOString();
+    const reorderVersion = typeof activeProject.version === 'number' ? activeProject.version + 1 : 2;
+
+    remoteSyncSkipRef.current.projects = true;
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === activeProject.id
+          ? { ...p, columns: updatedColumns, updatedAt: reorderUpdatedAt, version: reorderVersion }
+          : p
+      )
+    );
+    StorageService.updateProjectAsync(activeProject.id, { columns: updatedColumns }, 'reorder_columns', {
+      baseProject: activeProject,
+      updatedAt: reorderUpdatedAt,
+      version: reorderVersion,
+    }).then((res) => {
+      if (res?.success && res.project && !res.conflict) {
+        remoteSyncSkipRef.current.projects = true;
+        setProjects((prev) =>
+          prev.map((p) => (p.id === res.project!.id ? mergeProjectRecord(p, res.project!) : p))
+        );
+      }
+    });
     recordActivity(`reordenou os quadros em "${activeProject.name}"`, undefined, activeProject.id, undefined, {
       workspaceId: activeProject.workspaceId,
     });
@@ -3787,10 +3851,33 @@ export default function App() {
         : c
     );
 
-    setProjects((prev) =>
-      prev.map((p) => (p.id === activeProject.id ? { ...p, columns: updatedColumns } : p))
+    const updBaseTs = Math.max(
+      Date.parse(activeProject.updatedAt || '') || 0,
+      Date.parse(activeProject.createdAt || '') || 0
     );
-    StorageService.updateProjectAsync(activeProject.id, { columns: updatedColumns }, 'update_column');
+    const updUpdatedAt = new Date(Math.max(Date.now(), updBaseTs + 1)).toISOString();
+    const updVersion = typeof activeProject.version === 'number' ? activeProject.version + 1 : 2;
+
+    remoteSyncSkipRef.current.projects = true;
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === activeProject.id
+          ? { ...p, columns: updatedColumns, updatedAt: updUpdatedAt, version: updVersion }
+          : p
+      )
+    );
+    StorageService.updateProjectAsync(activeProject.id, { columns: updatedColumns }, 'update_column', {
+      baseProject: activeProject,
+      updatedAt: updUpdatedAt,
+      version: updVersion,
+    }).then((res) => {
+      if (res?.success && res.project && !res.conflict) {
+        remoteSyncSkipRef.current.projects = true;
+        setProjects((prev) =>
+          prev.map((p) => (p.id === res.project!.id ? mergeProjectRecord(p, res.project!) : p))
+        );
+      }
+    });
 
     recordActivity(
       prevCol.title !== trimmedTitle
@@ -3853,11 +3940,33 @@ export default function App() {
     const updatedColumns = cols.map((c) =>
       c.id === columnId ? { ...c, isArchived: !restore, archivedAt } : c
     );
-
-    setProjects((prev) =>
-      prev.map((p) => (p.id === targetProj.id ? { ...p, columns: updatedColumns } : p))
+    const archBaseTs = Math.max(
+      Date.parse(targetProj.updatedAt || '') || 0,
+      Date.parse(targetProj.createdAt || '') || 0
     );
-    StorageService.updateProjectAsync(targetProj.id, { columns: updatedColumns }, 'archive_column');
+    const archUpdatedAt = new Date(Math.max(Date.now(), archBaseTs + 1)).toISOString();
+    const archVersion = typeof targetProj.version === 'number' ? targetProj.version + 1 : 2;
+
+    remoteSyncSkipRef.current.projects = true;
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === targetProj.id
+          ? { ...p, columns: updatedColumns, updatedAt: archUpdatedAt, version: archVersion }
+          : p
+      )
+    );
+    StorageService.updateProjectAsync(targetProj.id, { columns: updatedColumns }, 'archive_column', {
+      baseProject: targetProj,
+      updatedAt: archUpdatedAt,
+      version: archVersion,
+    }).then((res) => {
+      if (res?.success && res.project && !res.conflict) {
+        remoteSyncSkipRef.current.projects = true;
+        setProjects((prev) =>
+          prev.map((p) => (p.id === res.project!.id ? mergeProjectRecord(p, res.project!) : p))
+        );
+      }
+    });
 
     recordActivity(
       `${restore ? 'restaurou' : 'arquivou'} o quadro "${targetCol.title}" no projeto "${targetProj.name}"`,
@@ -3956,16 +4065,43 @@ export default function App() {
   };
 
   const handleArchiveProject = (projectId: string, isArchived: boolean) => {
+    const proj = projects.find((p) => p.id === projectId);
+    const baseTs = Math.max(
+      Date.parse(proj?.updatedAt || '') || 0,
+      Date.parse(proj?.createdAt || '') || 0
+    );
+    const nextUpdatedAt = new Date(Math.max(Date.now(), baseTs + 1)).toISOString();
+    const nextVersion = typeof proj?.version === 'number' ? proj.version + 1 : 2;
+
+    remoteSyncSkipRef.current.projects = true;
     setProjects((prev) =>
-      prev.map((p) => (p.id === projectId ? { ...p, isArchived } : p))
+      prev.map((p) =>
+        p.id === projectId
+          ? { ...p, isArchived, updatedAt: nextUpdatedAt, version: nextVersion }
+          : p
+      )
     );
     if (isArchived && selectedProjectId === projectId) {
-      setSelectedProjectId('all');
+      const remainingActive = workspaceProjects.filter((p) => p.id !== projectId);
+      setSelectedProjectId(remainingActive[0]?.id || 'all');
+      if (viewMode === 'archived' && remainingActive.length === 0) {
+        setViewMode('kanban');
+      }
     } else if (!isArchived) {
       setSelectedProjectId(projectId);
     }
-    StorageService.updateProjectAsync(projectId, { isArchived }, 'archive_project');
-    const proj = projects.find((p) => p.id === projectId);
+    StorageService.updateProjectAsync(projectId, { isArchived }, 'archive_project', {
+      baseProject: proj,
+      updatedAt: nextUpdatedAt,
+      version: nextVersion,
+    }).then((res) => {
+      if (res?.success && res.project && !res.conflict) {
+        remoteSyncSkipRef.current.projects = true;
+        setProjects((prev) =>
+          prev.map((p) => (p.id === res.project!.id ? mergeProjectRecord(p, res.project!) : p))
+        );
+      }
+    });
     recordActivity(
       `${isArchived ? 'arquivou' : 'desarquivou'} o quadro "${proj?.name || 'Quadro'}"`,
       undefined,
