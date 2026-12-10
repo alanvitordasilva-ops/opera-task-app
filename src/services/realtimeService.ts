@@ -28,6 +28,18 @@ import {
   mergeStockWithdrawalLogs,
 } from '../utils/helpers.ts';
 
+function monotonicIsoTimestamp(...timestamps: Array<string | undefined | null>): string {
+  let maxMs = Date.now();
+  for (const ts of timestamps) {
+    if (!ts) continue;
+    const parsed = Date.parse(ts);
+    if (!Number.isNaN(parsed) && parsed >= maxMs) {
+      maxMs = parsed + 1;
+    }
+  }
+  return new Date(maxMs).toISOString();
+}
+
 export type SyncEntity =
   | 'tasks'
   | 'projects'
@@ -102,11 +114,16 @@ class RealtimeServiceImpl {
   private isResyncing = false;
   private lastResyncAt = 0;
   private connectionStatus: 'connected' | 'reconnecting' | 'offline' = 'offline';
-  private supabaseChannel: any = null;
-  private supabaseChannelName: string | null = null;
-  private isSupabaseSubscribed = false;
+  private supabaseBroadcastChannel: any = null;
+  private supabasePgChannel: any = null;
+  private supabaseOptChannel: any = null;
+  private supabaseChannelWorkspaceId: string | null = null;
+  private isBroadcastSubscribed = false;
+  private isPgSubscribed = false;
+  private useMinimalPgChannel = false;
   private hasSubscribedSupabaseOnce = false;
-  private supabaseReconnectTimer: any = null;
+  private supabaseBroadcastReconnectTimer: any = null;
+  private supabasePgReconnectTimer: any = null;
   private activeWorkspaceId: string | null = null;
   private activeProjectId: string | null = null;
   private pendingWsBroadcasts: Map<SyncEntity, SyncMessage> = new Map();
@@ -182,8 +199,10 @@ class RealtimeServiceImpl {
 
     if (SupabaseService.isConfigured()) {
       const channelHealthy = this.isSupabaseChannelHealthy();
-      const expectedName = `operatask-ws-${normWs}`;
-      if (workspaceChanged || !channelHealthy || this.supabaseChannelName !== expectedName) {
+      if (workspaceChanged || !channelHealthy || this.supabaseChannelWorkspaceId !== normWs) {
+        if (workspaceChanged) {
+          this.useMinimalPgChannel = false;
+        }
         this.setupSupabaseRealtime();
       }
     }
@@ -197,43 +216,68 @@ class RealtimeServiceImpl {
   }
 
   private isSupabaseChannelHealthy(): boolean {
-    if (!this.supabaseChannel || !this.isSupabaseSubscribed) return false;
-    const state = String(this.supabaseChannel.state || '').toLowerCase();
-    if (state && state !== 'joined' && state !== 'joining') {
-      return false;
-    }
+    const broadcastHealthy = Boolean(
+      this.supabaseBroadcastChannel &&
+        this.isBroadcastSubscribed &&
+        ['joined', 'joining'].includes(String(this.supabaseBroadcastChannel.state || '').toLowerCase() || 'joined')
+    );
+    const pgHealthy = Boolean(
+      this.supabasePgChannel &&
+        this.isPgSubscribed &&
+        ['joined', 'joining'].includes(String(this.supabasePgChannel.state || '').toLowerCase() || 'joined')
+    );
+    if (!broadcastHealthy && !pgHealthy) return false;
     try {
       const client: any = SupabaseService.getClient();
       if (client?.realtime && typeof client.realtime.isConnected === 'function') {
         if (!client.realtime.isConnected()) return false;
       }
     } catch {}
-    return true;
+    return broadcastHealthy;
   }
 
   public cleanupSupabaseChannel() {
-    if (this.supabaseReconnectTimer) {
-      clearTimeout(this.supabaseReconnectTimer);
-      this.supabaseReconnectTimer = null;
+    if (this.supabaseBroadcastReconnectTimer) {
+      clearTimeout(this.supabaseBroadcastReconnectTimer);
+      this.supabaseBroadcastReconnectTimer = null;
     }
-    const prevCh = this.supabaseChannel;
-    this.supabaseChannel = null;
-    this.supabaseChannelName = null;
-    this.isSupabaseSubscribed = false;
+    if (this.supabasePgReconnectTimer) {
+      clearTimeout(this.supabasePgReconnectTimer);
+      this.supabasePgReconnectTimer = null;
+    }
+    const prevChannels = [
+      this.supabaseBroadcastChannel,
+      this.supabasePgChannel,
+      this.supabaseOptChannel,
+    ].filter(Boolean);
+    this.supabaseBroadcastChannel = null;
+    this.supabasePgChannel = null;
+    this.supabaseOptChannel = null;
+    this.supabaseChannelWorkspaceId = null;
+    this.isBroadcastSubscribed = false;
+    this.isPgSubscribed = false;
 
     try {
       const client: any = SupabaseService.getClient();
       if (client) {
-        if (prevCh) {
-          client.removeChannel(prevCh);
-        }
-        // Varre quaisquer canais órfãos `operatask-ws-*` (ex.: remount StrictMode ou troca rápida de workspace)
+        prevChannels.forEach((ch) => {
+          try {
+            client.removeChannel(ch);
+          } catch {}
+        });
+        // Varre quaisquer canais órfãos `operatask-*` (ex.: remount StrictMode ou troca rápida de workspace)
         if (typeof client.getChannels === 'function') {
           const allChannels = client.getChannels();
           if (Array.isArray(allChannels)) {
             allChannels.forEach((ch: any) => {
               const topic = String(ch?.topic || ch?.subTopic || '');
-              if (topic.includes('operatask-ws-') && ch !== prevCh) {
+              if (
+                (topic.includes('operatask-ws-') ||
+                  topic.includes('operatask-broadcast-') ||
+                  topic.includes('operatask-pg-') ||
+                  topic.includes('operatask-opt-')) &&
+                !prevChannels.includes(ch)
+              ) {
                 try {
                   client.removeChannel(ch);
                 } catch {}
@@ -241,8 +285,12 @@ class RealtimeServiceImpl {
             });
           }
         }
-      } else if (prevCh && typeof prevCh.unsubscribe === 'function') {
-        prevCh.unsubscribe();
+      } else {
+        prevChannels.forEach((ch) => {
+          try {
+            if (typeof ch.unsubscribe === 'function') ch.unsubscribe();
+          } catch {}
+        });
       }
     } catch (e) {
       console.warn('[RealtimeService] Aviso ao remover canal Supabase:', e);
@@ -442,7 +490,12 @@ class RealtimeServiceImpl {
       }
 
       // Garante reconexão proativa se o canal Supabase caiu silenciosamente
-      if (supaConfigured && !supaLive && this.activeWorkspaceId && !this.supabaseReconnectTimer) {
+      if (
+        supaConfigured &&
+        !supaLive &&
+        this.activeWorkspaceId &&
+        !this.supabaseBroadcastReconnectTimer
+      ) {
         this.setupSupabaseRealtime();
       }
 
@@ -582,7 +635,7 @@ class RealtimeServiceImpl {
       return;
     }
     const wsOpen = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
-    if (wsOpen || this.isSupabaseSubscribed) {
+    if (wsOpen || this.isBroadcastSubscribed || this.isPgSubscribed) {
       this.setStatus('connected');
     } else {
       this.setStatus('reconnecting');
@@ -768,7 +821,7 @@ class RealtimeServiceImpl {
   private scheduleReconnect() {
     if (this.reconnectTimer) return;
     // Em ambientes serverless sem /ws mas com Supabase Realtime ativo, reduz reconexões desnecessárias do /ws
-    const supaActive = this.isSupabaseSubscribed && SupabaseService.isConfigured();
+    const supaActive = (this.isBroadcastSubscribed || this.isPgSubscribed) && SupabaseService.isConfigured();
     const maxDelay = supaActive && this.wsConsecutiveFailures >= 3 ? 60000 : 12000;
     const baseDelay = supaActive && this.wsConsecutiveFailures >= 3 ? 30000 : 1000 * Math.pow(1.5, this.reconnectAttempts);
     const delay = Math.min(baseDelay, maxDelay);
@@ -781,58 +834,142 @@ class RealtimeServiceImpl {
   }
 
   // ==========================================
-  // TIER 3: Supabase Realtime Unificado por Workspace (Android, iOS, Web e Desktop)
+  // TIER 3: Supabase Realtime Isolado por Workspace (Android, iOS, Web e Desktop)
+  // 1. Canal Broadcast puro (`operatask-broadcast-${wsId}`): nunca falha por divergência de schema/publicação
+  // 2. Canal Postgres Core (`operatask-pg-${wsId}`): cards, projects, workspaces, workspace_members
+  //    (com fallback automático para cards+projects caso alguma tabela auxiliar não esteja na publicação)
+  // 3. Canal Postgres Opcional (`operatask-opt-${wsId}`): tasks, stock_withdrawal_records, profiles
   // ==========================================
   public setupSupabaseRealtime() {
     try {
       const client = SupabaseService.getClient();
       if (!client) return;
 
-      // Limpeza obrigatória de qualquer canal anterior via removeChannel antes de abrir novo canal
+      // Limpeza obrigatória de qualquer canal anterior via removeChannel antes de abrir novos canais
       this.cleanupSupabaseChannel();
 
       const wsId = this.activeWorkspaceId || StorageService.getCurrentWorkspace()?.id || null;
-
-      // Se ainda não há workspace ativo definido, aguarda setActiveScope
       if (!wsId) return;
 
-      // Canal unificado por workspace: TODOS os usuários no mesmo workspace (em qualquer quadro/aba,
-      // seja iOS, Android, Web ou Desktop) compartilham a mesma sala Broadcast e Postgres Changes.
-      const wsFilter = `workspace_id=eq.${wsId}`;
-      const channelName = `operatask-ws-${wsId}`;
+      this.supabaseChannelWorkspaceId = wsId;
+      this.setupSupabaseBroadcastChannel(client, wsId);
+      this.setupSupabasePgChannel(client, wsId);
+      this.setupSupabaseOptionalChannel(client, wsId);
+    } catch (e) {
+      console.warn('Erro ao conectar Supabase Realtime:', e);
+    }
+  }
 
-      const channel = client
-        .channel(channelName, {
-          config: {
-            broadcast: { ack: false, self: false },
-          },
-        })
-        .on('broadcast', { event: 'entity_sync' }, (eventData: any) => {
-          if (eventData && eventData.payload) {
-            this.handleIncomingMessage(eventData.payload, 'broadcast');
+  private setupSupabaseBroadcastChannel(client: any, wsId: string) {
+    if (this.supabaseBroadcastReconnectTimer) {
+      clearTimeout(this.supabaseBroadcastReconnectTimer);
+      this.supabaseBroadcastReconnectTimer = null;
+    }
+    if (this.supabaseBroadcastChannel) {
+      try {
+        client.removeChannel(this.supabaseBroadcastChannel);
+      } catch {}
+      this.supabaseBroadcastChannel = null;
+      this.isBroadcastSubscribed = false;
+    }
+
+    const broadcastChannelName = `operatask-broadcast-${wsId}`;
+    const bChannel = client
+      .channel(broadcastChannelName, {
+        config: {
+          broadcast: { ack: false, self: false },
+        },
+      })
+      .on('broadcast', { event: 'entity_sync' }, (eventData: any) => {
+        if (eventData && eventData.payload) {
+          this.handleIncomingMessage(eventData.payload, 'broadcast');
+        }
+      })
+      .subscribe((status: string) => {
+        if (this.supabaseBroadcastChannel !== bChannel) return;
+        if (status === 'SUBSCRIBED') {
+          const wasReconnect = this.hasSubscribedSupabaseOnce;
+          this.hasSubscribedSupabaseOnce = true;
+          this.isBroadcastSubscribed = true;
+          this.recomputeConnectionStatus();
+
+          // Descarrega broadcasts pendentes gerados durante reconexão mobile
+          if (this.pendingSupabaseBroadcasts.length > 0) {
+            const toFlush = [...this.pendingSupabaseBroadcasts];
+            this.pendingSupabaseBroadcasts = [];
+            toFlush.forEach((queued) => {
+              try {
+                bChannel.send({
+                  type: 'broadcast',
+                  event: 'entity_sync',
+                  payload: queued,
+                });
+              } catch {}
+            });
           }
-        })
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'cards', filter: wsFilter },
-          (payload: any) => {
-            this.handleSupabaseDbChange(payload);
+
+          if (wasReconnect) {
+            this.pullSupabaseEntities().catch(() => {});
           }
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'tasks', filter: wsFilter },
-          (payload: any) => {
-            this.handleSupabaseDbChange(payload);
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          this.isBroadcastSubscribed = false;
+          this.recomputeConnectionStatus();
+          if (!this.supabaseBroadcastReconnectTimer && SupabaseService.isConfigured()) {
+            this.supabaseBroadcastReconnectTimer = setTimeout(() => {
+              this.supabaseBroadcastReconnectTimer = null;
+              const liveClient = SupabaseService.getClient();
+              if (
+                liveClient &&
+                this.activeWorkspaceId === wsId &&
+                (typeof navigator === 'undefined' || navigator.onLine)
+              ) {
+                this.setupSupabaseBroadcastChannel(liveClient, wsId);
+              }
+            }, 2500);
           }
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'projects', filter: wsFilter },
-          (payload: any) => {
-            this.handleSupabaseProjectChange(payload);
-          }
-        )
+        }
+      });
+
+    this.supabaseBroadcastChannel = bChannel;
+  }
+
+  private setupSupabasePgChannel(client: any, wsId: string) {
+    if (this.supabasePgReconnectTimer) {
+      clearTimeout(this.supabasePgReconnectTimer);
+      this.supabasePgReconnectTimer = null;
+    }
+    if (this.supabasePgChannel) {
+      try {
+        client.removeChannel(this.supabasePgChannel);
+      } catch {}
+      this.supabasePgChannel = null;
+      this.isPgSubscribed = false;
+    }
+
+    const wsFilter = `workspace_id=eq.${wsId}`;
+    const pgChannelName = this.useMinimalPgChannel
+      ? `operatask-pg-core-${wsId}`
+      : `operatask-pg-${wsId}`;
+
+    let pgChannel = client
+      .channel(pgChannelName)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'cards', filter: wsFilter },
+        (payload: any) => {
+          this.handleSupabaseDbChange(payload);
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'projects', filter: wsFilter },
+        (payload: any) => {
+          this.handleSupabaseProjectChange(payload);
+        }
+      );
+
+    if (!this.useMinimalPgChannel) {
+      pgChannel = pgChannel
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'workspaces', filter: `id=eq.${wsId}` },
@@ -864,78 +1001,91 @@ class RealtimeServiceImpl {
               }
             }
           }
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'profiles', filter: wsFilter },
-          (payload: any) => {
-            this.handleSupabaseProfileChange(payload);
-          }
-        )
-        .on(
-          'postgres_changes',
-          {
-            event: '*',
-            schema: 'public',
-            table: 'stock_withdrawal_records',
-            filter: wsFilter,
-          },
-          (payload: any) => {
-            this.handleSupabaseStockWithdrawalChange(payload);
-          }
-        )
-        .subscribe((status: string) => {
-          // Ignora callbacks de canais já substituídos
-          if (this.supabaseChannel !== channel) return;
-          if (status === 'SUBSCRIBED') {
-            const wasReconnect = this.hasSubscribedSupabaseOnce;
-            this.hasSubscribedSupabaseOnce = true;
-            this.isSupabaseSubscribed = true;
-            this.recomputeConnectionStatus();
-
-            // Descarrega broadcasts pendentes gerados durante reconexão mobile
-            if (this.pendingSupabaseBroadcasts.length > 0) {
-              const toFlush = [...this.pendingSupabaseBroadcasts];
-              this.pendingSupabaseBroadcasts = [];
-              toFlush.forEach((queued) => {
-                try {
-                  channel.send({
-                    type: 'broadcast',
-                    event: 'entity_sync',
-                    payload: queued,
-                  });
-                } catch {}
-              });
-            }
-
-            // Ao reconectar após queda ou suspensão iOS/Android, puxa imediatamente o delta da nuvem
-            if (wasReconnect) {
-              this.pullSupabaseEntities().catch(() => {});
-            }
-          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-            this.isSupabaseSubscribed = false;
-            this.recomputeConnectionStatus();
-            if (!this.supabaseReconnectTimer && SupabaseService.isConfigured()) {
-              this.supabaseReconnectTimer = setTimeout(() => {
-                this.supabaseReconnectTimer = null;
-                if (this.activeWorkspaceId && (typeof navigator === 'undefined' || navigator.onLine)) {
-                  this.setupSupabaseRealtime();
-                }
-              }, 2500);
-            }
-          }
-        });
-
-      this.supabaseChannel = channel;
-      this.supabaseChannelName = channelName;
-    } catch (e) {
-      console.warn('Erro ao conectar Supabase Realtime:', e);
+        );
     }
+
+    pgChannel.subscribe((status: string) => {
+      if (this.supabasePgChannel !== pgChannel) return;
+      if (status === 'SUBSCRIBED') {
+        this.isPgSubscribed = true;
+        this.recomputeConnectionStatus();
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        this.isPgSubscribed = false;
+        this.recomputeConnectionStatus();
+        // Se o canal completo falhou (ex.: tabela auxiliar fora da publicação), faz downgrade imediato para cards + projects
+        if (status === 'CHANNEL_ERROR' && !this.useMinimalPgChannel) {
+          this.useMinimalPgChannel = true;
+        }
+        if (!this.supabasePgReconnectTimer && SupabaseService.isConfigured()) {
+          this.supabasePgReconnectTimer = setTimeout(() => {
+            this.supabasePgReconnectTimer = null;
+            const liveClient = SupabaseService.getClient();
+            if (
+              liveClient &&
+              this.activeWorkspaceId === wsId &&
+              (typeof navigator === 'undefined' || navigator.onLine)
+            ) {
+              this.setupSupabasePgChannel(liveClient, wsId);
+            }
+          }, 3000);
+        }
+      }
+    });
+
+    this.supabasePgChannel = pgChannel;
+  }
+
+  private setupSupabaseOptionalChannel(client: any, wsId: string) {
+    if (this.supabaseOptChannel) {
+      try {
+        client.removeChannel(this.supabaseOptChannel);
+      } catch {}
+      this.supabaseOptChannel = null;
+    }
+
+    const wsFilter = `workspace_id=eq.${wsId}`;
+    const optChannel = client
+      .channel(`operatask-opt-${wsId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'tasks', filter: wsFilter },
+        (payload: any) => {
+          this.handleSupabaseDbChange(payload);
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'profiles' },
+        (payload: any) => {
+          this.handleSupabaseProfileChange(payload);
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'stock_withdrawal_records', filter: wsFilter },
+        (payload: any) => {
+          this.handleSupabaseStockWithdrawalChange(payload);
+        }
+      )
+      .subscribe((status: string) => {
+        // Falhas em tabelas opcionais (ex.: tabela ainda não criada/publicada) são isoladas e jamais afetam cards/projects/broadcast
+        if (status === 'CHANNEL_ERROR') {
+          try {
+            if (this.supabaseOptChannel === optChannel) {
+              client.removeChannel(optChannel);
+              this.supabaseOptChannel = null;
+            }
+          } catch {}
+        }
+      });
+
+    this.supabaseOptChannel = optChannel;
   }
 
   /**
    * Atualização idempotente de cards/tarefas a partir de eventos INSERT/UPDATE/DELETE do Supabase.
-   * Verifica estritamente pelo `id` para jamais duplicar cartões e preserva mesclagem por timestamp.
+   * Verifica estritamente pelo `id` para jamais duplicar cartões e aplica commits reais do banco
+   * mesmo quando há clock skew entre dispositivos ou tabela sem coluna `version`.
    */
   private handleSupabaseDbChange(payload: any) {
     try {
@@ -958,6 +1108,11 @@ class RealtimeServiceImpl {
         });
       }
 
+      // Se há uma mutação local em voo para este exato card, aguarda o retorno dela para não regredir o estado otimista
+      if (eventType !== 'DELETE' && StorageService.isTaskMutationInFlight(rowId)) {
+        return;
+      }
+
       const currentTasks: any[] = StorageService.getTasks();
 
       let nextTasks: any[];
@@ -972,8 +1127,20 @@ class RealtimeServiceImpl {
         const existingIdx = currentTasks.findIndex((t: any) => t && t.id === mapped.id);
 
         if (existingIdx !== -1) {
-          // UPDATE ou INSERT idempotente (já existe localmente): atualiza no lugar sem duplicar
-          const merged = mergeTaskRecord(currentTasks[existingIdx], mapped);
+          const existing = currentTasks[existingIdx];
+          // Evento postgres_changes acabou de ser confirmado no banco: garante precedência sobre cache local obsoleto
+          // preservando mesclagem item a item do checklist e comentários por ID.
+          const liveIncoming = {
+            ...mapped,
+            updatedAt: monotonicIsoTimestamp(mapped.updatedAt, existing?.updatedAt),
+            version:
+              typeof mapped.version === 'number'
+                ? mapped.version
+                : typeof existing?.version === 'number'
+                ? existing.version
+                : undefined,
+          };
+          const merged = mergeTaskRecord(existing, liveIncoming);
           nextTasks = currentTasks.map((t: any, idx: number) => (idx === existingIdx ? merged : t));
         } else {
           // INSERT de novo card remoto: adiciona uma única vez
@@ -982,7 +1149,7 @@ class RealtimeServiceImpl {
       }
 
       this.notifyEntityListeners('tasks', nextTasks, {
-        action: eventType === 'DELETE' ? 'delete_task' : `supabase_${eventType.toLowerCase()}`,
+        action: eventType === 'DELETE' ? 'delete_task' : 'supabase_db_sync',
         targetId: rowId,
       });
     } catch (e) {
@@ -992,7 +1159,7 @@ class RealtimeServiceImpl {
 
   /**
    * Atualização idempotente de projetos/quadros a partir de eventos INSERT/UPDATE/DELETE do Supabase.
-   * Nunca duplica quadros ou colunas e aplica imediatamente sem refetch desnecessário.
+   * Nunca duplica quadros ou colunas e aplica imediatamente sem ser bloqueado por schema sem `updated_at`.
    */
   private handleSupabaseProjectChange(payload: any) {
     try {
@@ -1001,6 +1168,10 @@ class RealtimeServiceImpl {
       if (!rowData || !rowData.id) return;
 
       const projId = String(rowData.id);
+      if (eventType !== 'DELETE' && StorageService.isProjectMutationInFlight(projId)) {
+        return;
+      }
+
       const currentProjects: any[] = StorageService.getProjects();
 
       let nextProjects: any[];
@@ -1014,8 +1185,21 @@ class RealtimeServiceImpl {
         const mapped = SupabaseService.mapRowToProject(rowData);
         const existingIdx = currentProjects.findIndex((p: any) => p && p.id === mapped.id);
         if (existingIdx !== -1) {
+          const existing = currentProjects[existingIdx];
+          const liveProject = {
+            ...existing,
+            ...mapped,
+            columns: dedupeColumnsById(mapped.columns),
+            updatedAt: mapped.updatedAt || monotonicIsoTimestamp(existing?.updatedAt, existing?.createdAt),
+            version:
+              typeof mapped.version === 'number'
+                ? mapped.version
+                : typeof existing?.version === 'number'
+                ? existing.version
+                : undefined,
+          };
           nextProjects = currentProjects.map((p: any, idx: number) =>
-            idx === existingIdx ? mergeProjectRecord(p, mapped) : p
+            idx === existingIdx ? liveProject : p
           );
         } else {
           nextProjects = [
@@ -1026,7 +1210,7 @@ class RealtimeServiceImpl {
       }
 
       this.notifyEntityListeners('projects', nextProjects, {
-        action: eventType === 'DELETE' ? 'delete_project' : 'update_project',
+        action: eventType === 'DELETE' ? 'delete_project' : 'supabase_update_project',
         targetId: projId,
       });
     } catch (e) {
@@ -1239,6 +1423,7 @@ class RealtimeServiceImpl {
     const isAuthoritativeProjectAction =
       isDestructiveAction ||
       action === 'update_project' ||
+      action === 'supabase_update_project' ||
       action === 'archive_project' ||
       action === 'delete_column' ||
       action === 'archive_column' ||
@@ -1264,7 +1449,7 @@ class RealtimeServiceImpl {
     ) {
       const deletedIds = getDeletedTaskIds();
       const deletedSet = new Set(deletedIds);
-      if (action === 'conflict_reconciled' && meta?.targetId) {
+      if ((action === 'conflict_reconciled' || action === 'supabase_db_sync') && meta?.targetId) {
         const targetTask = data.find((t: any) => t && t.id === meta.targetId);
         try {
           const existingRaw = localStorage.getItem(storageKey);
@@ -1448,35 +1633,62 @@ class RealtimeServiceImpl {
               }
               const prev = map.get(incoming.id);
               if (prev) {
-                const mergedProj = mergeProjectRecord(prev, {
-                  ...incoming,
-                  columns: dedupeColumnsById(incoming.columns),
-                });
-                const prevTs = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
-                const incTs = Date.parse(incoming.updatedAt || incoming.createdAt || '') || 0;
-                const prevVer = typeof prev.version === 'number' ? prev.version : 0;
-                const incVer = typeof incoming.version === 'number' ? incoming.version : 0;
-                const prevIsStrictlyNewer =
-                  (prevVer > 0 && incVer > 0 && prevVer > incVer) ||
-                  (prevTs > incTs) ||
-                  (prevTs === incTs && prevVer > incVer);
+                const isLiveDbProjectEvent =
+                  action === 'supabase_update_project' && (!meta?.targetId || meta.targetId === incoming.id);
+                const isCloudResync = action === 'cloud_resync';
+                const hasIncomingUpdatedAt = Boolean(incoming.updatedAt);
 
-                if (prevIsStrictlyNewer) {
-                  // Preserva estado local mais recente (ex.: arquivamento/restauração recém-aplicado)
-                  map.set(incoming.id, { ...mergedProj, columns: dedupeColumnsById(prev.columns) });
-                } else if (isAuthoritativeProjectAction && Array.isArray(incoming.columns)) {
+                if (isLiveDbProjectEvent) {
                   map.set(incoming.id, {
-                    ...mergedProj,
+                    ...prev,
+                    ...incoming,
+                    columns: dedupeColumnsById(incoming.columns),
+                  });
+                } else if (
+                  isCloudResync &&
+                  !hasIncomingUpdatedAt &&
+                  !StorageService.isProjectMutationInFlight(incoming.id)
+                ) {
+                  // Tabela projects sem coluna updated_at: confia diretamente na leitura da nuvem
+                  map.set(incoming.id, {
+                    ...prev,
+                    ...incoming,
                     columns: dedupeColumnsById(incoming.columns),
                   });
                 } else {
-                  const resolvedCols = mergeProjectColumns(
-                    prev.columns,
-                    incoming.columns,
-                    incoming.id,
-                    localTasksForCols
-                  );
-                  map.set(incoming.id, { ...mergedProj, columns: dedupeColumnsById(resolvedCols) });
+                  const mergedProj = mergeProjectRecord(prev, {
+                    ...incoming,
+                    columns: dedupeColumnsById(incoming.columns),
+                  });
+                  const prevTs = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
+                  const incTs = Date.parse(incoming.updatedAt || incoming.createdAt || '') || 0;
+                  const prevVer = typeof prev.version === 'number' ? prev.version : 0;
+                  const incVer = typeof incoming.version === 'number' ? incoming.version : 0;
+                  const prevIsStrictlyNewer =
+                    (prevVer > 0 && incVer > 0 && prevVer > incVer) ||
+                    (hasIncomingUpdatedAt && prevTs > incTs);
+
+                  if (prevIsStrictlyNewer) {
+                    // Preserva estado local mais recente (ex.: arquivamento/restauração recém-aplicado)
+                    map.set(incoming.id, { ...mergedProj, columns: dedupeColumnsById(prev.columns) });
+                  } else if (
+                    (isAuthoritativeProjectAction || isCloudResync) &&
+                    Array.isArray(incoming.columns) &&
+                    incoming.columns.length > 0
+                  ) {
+                    map.set(incoming.id, {
+                      ...mergedProj,
+                      columns: dedupeColumnsById(incoming.columns),
+                    });
+                  } else {
+                    const resolvedCols = mergeProjectColumns(
+                      prev.columns,
+                      incoming.columns,
+                      incoming.id,
+                      localTasksForCols
+                    );
+                    map.set(incoming.id, { ...mergedProj, columns: dedupeColumnsById(resolvedCols) });
+                  }
                 }
               } else {
                 map.set(incoming.id, { ...incoming, columns: dedupeColumnsById(incoming.columns) });
@@ -1698,9 +1910,9 @@ class RealtimeServiceImpl {
     }
 
     // 3. Supabase Realtime Broadcast (multiplataforma: Android, iOS, Web e Desktop no mesmo workspace)
-    if (this.supabaseChannel && this.isSupabaseSubscribed) {
+    if (this.supabaseBroadcastChannel && this.isBroadcastSubscribed) {
       try {
-        this.supabaseChannel.send({
+        this.supabaseBroadcastChannel.send({
           type: 'broadcast',
           event: 'entity_sync',
           payload: message,

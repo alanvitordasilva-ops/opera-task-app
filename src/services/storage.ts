@@ -561,6 +561,7 @@ interface PendingSyncOp {
 
 let isFlushingPendingQueue = false;
 const inFlightProjectMutations = new Map<string, number>();
+const inFlightTaskMutations = new Map<string, number>();
 
 function readPendingSyncQueue(): PendingSyncOp[] {
   if (typeof window === 'undefined') return [];
@@ -1903,11 +1904,19 @@ export const StorageService = {
           );
 
           // Mescla projetos da nuvem respeitando timestamp/versão e preservando mutações locais em andamento
-          const localTasksForCols = this.getTasks();
           validCloudProjects.forEach((cp) => {
             const prev = projMap.get(cp.id);
             if (prev) {
               if (inFlightProjectMutations.has(cp.id) || pendingProjIds.has(cp.id)) {
+                return;
+              }
+              // Se a tabela projects no Supabase ainda não possui coluna updated_at, confia diretamente na leitura da nuvem
+              if (!cp.updatedAt) {
+                projMap.set(cp.id, {
+                  ...prev,
+                  ...cp,
+                  columns: dedupeColumnsById(cp.columns),
+                });
                 return;
               }
               const mergedProj = mergeProjectRecord(prev, cp);
@@ -1916,20 +1925,17 @@ export const StorageService = {
               const prevVer = typeof prev.version === 'number' ? prev.version : 0;
               const cpVer = typeof cp.version === 'number' ? cp.version : 0;
               const prevIsStrictlyNewer =
-                (prevVer > 0 && cpVer > 0 && prevVer > cpVer) ||
-                prevTs > cpTs ||
-                (prevTs === cpTs && prevVer > cpVer);
+                (prevVer > 0 && cpVer > 0 && prevVer > cpVer) || prevTs > cpTs;
 
               if (prevIsStrictlyNewer) {
                 projMap.set(cp.id, { ...mergedProj, columns: dedupeColumnsById(prev.columns) });
               } else {
-                const resolvedCols = mergeProjectColumns(
-                  prev.columns,
-                  cp.columns,
-                  cp.id,
-                  localTasksForCols
-                );
-                projMap.set(cp.id, { ...mergedProj, columns: dedupeColumnsById(resolvedCols) });
+                projMap.set(cp.id, {
+                  ...mergedProj,
+                  columns: dedupeColumnsById(
+                    Array.isArray(cp.columns) && cp.columns.length > 0 ? cp.columns : prev.columns
+                  ),
+                });
               }
             } else {
               projMap.set(cp.id, { ...cp, columns: dedupeColumnsById(cp.columns) });
@@ -2287,10 +2293,15 @@ export const StorageService = {
         ? options.version
         : typeof existingProject?.version === 'number'
         ? existingProject.version + 1
-        : 2;
+        : undefined;
     const nextList = current.map((p) =>
       p.id === projectId
-        ? { ...p, ...minimalUpdates, updatedAt: nowIso, version: nextVersion }
+        ? {
+            ...p,
+            ...minimalUpdates,
+            updatedAt: nowIso,
+            ...(nextVersion !== undefined ? { version: nextVersion } : {}),
+          }
         : p
     );
     const updatedProject = nextList.find((p) => p.id === projectId);
@@ -2345,20 +2356,7 @@ export const StorageService = {
         );
 
         if (cloudRes.success && cloudRes.project) {
-          // Garante que updatedAt/version nunca regridam caso a tabela ainda não tenha essas colunas
-          const serverProj: Project = cloudRes.conflict
-            ? cloudRes.project
-            : {
-                ...cloudRes.project,
-                updatedAt:
-                  (Date.parse(cloudRes.project.updatedAt || '') || 0) >= (Date.parse(nowIso) || 0)
-                    ? cloudRes.project.updatedAt
-                    : nowIso,
-                version: Math.max(
-                  typeof cloudRes.project.version === 'number' ? cloudRes.project.version : 0,
-                  nextVersion
-                ),
-              };
+          const serverProj: Project = cloudRes.project;
 
           const latestProjects = this.getProjects();
           const reconciledList = latestProjects.map((p) =>
@@ -2366,6 +2364,13 @@ export const StorageService = {
           );
           localStorage.setItem(STORAGE_KEYS.PROJECTS, JSON.stringify(reconciledList));
           writeIndexedDB(STORAGE_KEYS.PROJECTS, reconciledList).catch(() => {});
+
+          if (!cloudRes.conflict && serverProj.updatedAt && serverProj.updatedAt !== nowIso) {
+            RealtimeService.broadcast('projects', [serverProj], {
+              action,
+              targetId: projectId,
+            });
+          }
 
           if (cloudRes.conflict) {
             RealtimeService.notifyLocalEntityUpdate('projects', reconciledList, {
@@ -3842,6 +3847,38 @@ export const StorageService = {
   // OPERAÇÕES ASSÍNCRONAS CONECTADAS DIRETAMENTE AO SUPABASE (CLOUD-FIRST)
   // ========================================================================
 
+  isProjectMutationInFlight(projectId: string): boolean {
+    if (!projectId) return false;
+    const startedAt = inFlightProjectMutations.get(projectId);
+    if (startedAt) {
+      if (Date.now() - startedAt > 15000) {
+        inFlightProjectMutations.delete(projectId);
+      } else {
+        return true;
+      }
+    }
+    return readPendingSyncQueue().some(
+      (op) => (op.type === 'update_project' || op.type === 'create_project') && op.id === projectId
+    );
+  },
+
+  isTaskMutationInFlight(taskId: string): boolean {
+    if (!taskId) return false;
+    const startedAt = inFlightTaskMutations.get(taskId);
+    if (startedAt) {
+      if (Date.now() - startedAt > 15000) {
+        inFlightTaskMutations.delete(taskId);
+      } else {
+        return true;
+      }
+    }
+    return readPendingSyncQueue().some(
+      (op) =>
+        (op.type === 'update_task' || op.type === 'create_task' || op.type === 'patch_checklist') &&
+        op.id === taskId
+    );
+  },
+
   /**
    * Buscar tarefas da nuvem do Supabase de forma assíncrona com fallback local
    * Sem apagar cards locais mais recentes ou ainda não sincronizados.
@@ -3852,7 +3889,27 @@ export const StorageService = {
         const res = await SupabaseService.fetchTasks(workspaceId, projectId);
         if (res.success && Array.isArray(res.tasks)) {
           const resetMs = getLocalLastResetAtMs();
-          const validCloudTasks = res.tasks.filter((rt) => !isPreResetZombieRecord(rt, resetMs));
+          const nowMs = Date.now();
+          inFlightTaskMutations.forEach((startedAt, tid) => {
+            if (nowMs - startedAt > 15000) inFlightTaskMutations.delete(tid);
+          });
+          const pendingTaskIds = new Set(
+            readPendingSyncQueue()
+              .filter(
+                (op) =>
+                  op.type === 'update_task' ||
+                  op.type === 'create_task' ||
+                  op.type === 'patch_checklist'
+              )
+              .map((op) => op.id)
+          );
+          const validCloudTasks = res.tasks.filter(
+            (rt) =>
+              rt?.id &&
+              !isPreResetZombieRecord(rt, resetMs) &&
+              !inFlightTaskMutations.has(rt.id) &&
+              !pendingTaskIds.has(rt.id)
+          );
           const localTasks = this.getTasks();
           const merged = mergeTaskLists(localTasks, validCloudTasks, getDeletedTaskIds());
           localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(merged));
@@ -4045,13 +4102,21 @@ export const StorageService = {
       });
     }
 
-    // 1. Atualiza estado local imediatamente (otimista)
+    // 1. Atualiza estado local imediatamente (otimista) sem inventar versão inexistente no schema
     const optimisticVersion =
-      typeof existingLocal?.version === 'number' ? existingLocal.version + 1 : 2;
+      typeof existingLocal?.version === 'number' ? existingLocal.version + 1 : undefined;
     const optimisticTask: Task | undefined = existingLocal
-      ? { ...existingLocal, ...normalizedUpdates, version: optimisticVersion }
+      ? {
+          ...existingLocal,
+          ...normalizedUpdates,
+          ...(optimisticVersion !== undefined ? { version: optimisticVersion } : {}),
+        }
       : fallbackFullTask
-      ? { ...fallbackFullTask, ...normalizedUpdates, version: fallbackFullTask.version || 1 }
+      ? {
+          ...fallbackFullTask,
+          ...normalizedUpdates,
+          ...(typeof fallbackFullTask.version === 'number' ? { version: fallbackFullTask.version } : {}),
+        }
       : undefined;
 
     const updatedList = existingLocal
@@ -4126,6 +4191,7 @@ export const StorageService = {
 
     // 3. Persiste parcialmente no Supabase com CAS por `updated_at`/`version` e reconciliação 3-way
     if (SupabaseService.isConfigured()) {
+      inFlightTaskMutations.set(taskId, Date.now());
       try {
         const cloudRes = await SupabaseService.updateTask(taskId, normalizedUpdates, {
           expectedUpdatedAt,
@@ -4142,6 +4208,13 @@ export const StorageService = {
             : mergeTaskLists(latest, [cloudRes.task], getDeletedTaskIds());
           localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(nextTasks));
           writeIndexedDB(STORAGE_KEYS.TASKS, nextTasks).catch(() => {});
+
+          if (!cloudRes.conflict && cloudRes.task.updatedAt !== nowIso) {
+            RealtimeService.broadcast('tasks', [cloudRes.task], {
+              action: 'update_task',
+              targetId: taskId,
+            });
+          }
 
           if (cloudRes.conflict) {
             RealtimeService.notifyLocalEntityUpdate('tasks', nextTasks, {
@@ -4189,6 +4262,8 @@ export const StorageService = {
       } catch (e) {
         enqueuePendingSync({ type: 'update_task', id: taskId, payload: { updates: normalizedUpdates } });
         console.warn('[StorageService] Erro ao atualizar tarefa no Supabase:', e);
+      } finally {
+        inFlightTaskMutations.delete(taskId);
       }
     }
     return { success: true };
@@ -4273,6 +4348,7 @@ export const StorageService = {
 
     // 4. Patch isolado no Supabase (RPC atômica ou read-merge-write enviando apenas checklist + updated_at)
     if (SupabaseService.isConfigured()) {
+      inFlightTaskMutations.set(taskId, Date.now());
       try {
         const cloudRes = await SupabaseService.patchTaskChecklistItem(taskId, safePatch);
         if (cloudRes.success && cloudRes.task) {
@@ -4281,7 +4357,7 @@ export const StorageService = {
           localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(merged));
           writeIndexedDB(STORAGE_KEYS.TASKS, merged).catch(() => {});
           RealtimeService.notifyLocalEntityUpdate('tasks', merged, {
-            action: 'supabase_update',
+            action: 'supabase_db_sync',
             targetId: taskId,
           });
           return { success: true, task: cloudRes.task };
@@ -4290,6 +4366,8 @@ export const StorageService = {
       } catch (e) {
         enqueuePendingSync({ type: 'patch_checklist', id: taskId, payload: safePatch });
         console.warn('[StorageService] Erro ao aplicar patch isolado de checklist no Supabase:', e);
+      } finally {
+        inFlightTaskMutations.delete(taskId);
       }
     }
 
@@ -4334,7 +4412,7 @@ export const StorageService = {
       const nextTask: Task = {
         ...t,
         ...partial,
-        version: typeof t.version === 'number' ? t.version + 1 : 2,
+        ...(typeof t.version === 'number' ? { version: t.version + 1 } : {}),
       };
       changedTasks.push(nextTask);
       return nextTask;
@@ -4373,6 +4451,8 @@ export const StorageService = {
     }
 
     if (SupabaseService.isConfigured()) {
+      const nowInFlight = Date.now();
+      changedTasks.forEach((ct) => inFlightTaskMutations.set(ct.id, nowInFlight));
       try {
         await Promise.all(
           Array.from(partialPerId.entries()).map(([id, partial]) => {
@@ -4386,6 +4466,8 @@ export const StorageService = {
         );
       } catch (e) {
         console.warn('[StorageService] Erro ao atualizar lote de tarefas no Supabase:', e);
+      } finally {
+        changedTasks.forEach((ct) => inFlightTaskMutations.delete(ct.id));
       }
     }
     return { success: true };

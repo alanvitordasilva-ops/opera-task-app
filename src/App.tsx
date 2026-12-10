@@ -673,7 +673,13 @@ export default function App() {
             storedAll.forEach((sp) => {
               if (sp?.id && !deletedProjSet.has(sp.id) && !deletedWsSet.has(sp.workspaceId)) {
                 const existing = map.get(sp.id);
-                map.set(sp.id, existing ? mergeProjectRecord(existing, sp) : sp);
+                if (!existing) {
+                  map.set(sp.id, sp);
+                } else if (!sp.updatedAt && !StorageService.isProjectMutationInFlight(sp.id)) {
+                  map.set(sp.id, { ...existing, ...sp, columns: dedupeColumnsById(sp.columns) });
+                } else {
+                  map.set(sp.id, mergeProjectRecord(existing, sp));
+                }
               }
             });
             const next = Array.from(map.values());
@@ -807,7 +813,8 @@ export default function App() {
     const unsubTasks = RealtimeService.subscribe('tasks', (incomingTasks: Task[], meta) => {
       if (Array.isArray(incomingTasks)) {
         const action = String(meta?.action || '');
-        const isConflictReconcile = action === 'conflict_reconciled' && Boolean(meta?.targetId);
+        const isConflictReconcile =
+          (action === 'conflict_reconciled' || action === 'supabase_db_sync') && Boolean(meta?.targetId);
         // Apenas ações explicitamente destrutivas substituem a lista; reconciliações HTTP/nuvem sempre mesclam com tombstones
         const isAuthoritativeReplace =
           action.includes('delete') ||
@@ -875,7 +882,9 @@ export default function App() {
     const unsubProjects = RealtimeService.subscribe('projects', (incomingProjects: Project[], meta) => {
       if (Array.isArray(incomingProjects)) {
         const action = String(meta?.action || '');
-        const isConflictReconcile = action === 'conflict_reconciled' && Boolean(meta?.targetId);
+        const isConflictReconcile =
+          (action === 'conflict_reconciled' || action === 'supabase_update_project') && Boolean(meta?.targetId);
+        const isCloudResync = action === 'cloud_resync';
         const isDestructiveProjectSync =
           (action.includes('delete') && !action.includes('column')) ||
           action.includes('reset') ||
@@ -907,7 +916,13 @@ export default function App() {
             });
             sanitized.forEach((sp) => {
               const existing = map.get(sp.id);
-              map.set(sp.id, existing ? mergeProjectRecord(existing, sp) : sp);
+              if (!existing) {
+                map.set(sp.id, sp);
+              } else if (isCloudResync && !sp.updatedAt && !StorageService.isProjectMutationInFlight(sp.id)) {
+                map.set(sp.id, { ...existing, ...sp, columns: dedupeColumnsById(sp.columns) });
+              } else {
+                map.set(sp.id, mergeProjectRecord(existing, sp));
+              }
             });
             next = Array.from(map.values());
           }
@@ -1761,6 +1776,7 @@ export default function App() {
         ? { ...existingTask, ...updatedFields }
         : undefined;
 
+      remoteSyncSkipRef.current.tasks = true;
       setTasks((prev) => {
         const exists = prev.some((t) => t.id === taskData.id);
         if (!exists && mergedSnapshot) {
@@ -2052,6 +2068,7 @@ export default function App() {
         updatedAt: nowIso,
       };
 
+      remoteSyncSkipRef.current.tasks = true;
       setTasks((prev) => [newTask, ...prev.filter((t) => t.id !== newTask.id)]);
 
       // Criação assíncrona na nuvem do Supabase
@@ -2095,6 +2112,7 @@ export default function App() {
     };
     const previousItem = (existingTask.checklist || []).find((i) => i.id === patch.itemId);
 
+    remoteSyncSkipRef.current.tasks = true;
     setTasks((prev) =>
       prev.map((t) =>
         t.id === taskId
@@ -2194,6 +2212,7 @@ export default function App() {
       ...(targetTask.activities || []),
     ];
 
+    remoteSyncSkipRef.current.tasks = true;
     setTasks((prev) =>
       prev.map((t) => {
         if (t.id !== taskId) return t;
@@ -2312,6 +2331,7 @@ export default function App() {
 
     const batchUpdateMap = new Map(batchUpdates.map((b) => [b.id, b]));
 
+    remoteSyncSkipRef.current.tasks = true;
     setTasks((prev) =>
       prev.map((t) => {
         const b = batchUpdateMap.get(t.id);
@@ -2427,6 +2447,7 @@ export default function App() {
       }
     }
 
+    remoteSyncSkipRef.current.tasks = true;
     setTasks((prev) =>
       prev.map((t) =>
         t.id === taskId
@@ -2607,6 +2628,7 @@ export default function App() {
     }
 
     const archivedAt = new Date().toISOString();
+    remoteSyncSkipRef.current.tasks = true;
     setTasks((prev) =>
       prev.map((t) =>
         t.id === taskId
@@ -2615,18 +2637,32 @@ export default function App() {
               isArchived: true,
               archivedAt,
               isInStock: false,
-              updatedAt: new Date().toISOString(),
+              updatedAt: archivedAt,
             }
           : t
       )
     );
 
-    // Atualização assíncrona no Supabase
-    StorageService.updateTaskAsync(taskId, {
-      isArchived: true,
-      archivedAt,
-      isInStock: false,
-    });
+    // Atualização assíncrona no Supabase com baseTask para diff parcial preciso
+    StorageService.updateTaskAsync(
+      taskId,
+      {
+        isArchived: true,
+        archivedAt,
+        isInStock: false,
+      },
+      {
+        ...taskToArchive,
+        isArchived: true,
+        archivedAt,
+        isInStock: false,
+        updatedAt: archivedAt,
+      },
+      {
+        expectedUpdatedAt: taskToArchive.updatedAt,
+        baseTask: taskToArchive,
+      }
+    );
 
     recordActivity('arquivou o card', taskToArchive.title, taskToArchive.projectId, taskToArchive.id, {
       workspaceId: taskToArchive.workspaceId,
@@ -2677,6 +2713,7 @@ export default function App() {
         updatedAt: nowIso,
       };
 
+      remoteSyncSkipRef.current.tasks = true;
       setTasks((prev) => prev.map((t) => (t.id === taskId ? updatedSnapshot : t)));
       setTaskToEdit((prev) => (prev && prev.id === taskId ? updatedSnapshot : prev));
 
@@ -2743,6 +2780,8 @@ export default function App() {
       ? preferredColId
       : activeCols[0]?.id || preferredColId;
 
+    const restoredAt = new Date().toISOString();
+    remoteSyncSkipRef.current.tasks = true;
     setTasks((prev) =>
       prev.map((t) => {
         if (t.id !== taskId) return t;
@@ -2751,17 +2790,31 @@ export default function App() {
           isArchived: false,
           archivedAt: undefined,
           columnId: nextColumnId,
-          updatedAt: new Date().toISOString(),
+          updatedAt: restoredAt,
         };
       })
     );
 
-    // Atualização assíncrona no Supabase
-    StorageService.updateTaskAsync(taskId, {
-      isArchived: false,
-      archivedAt: undefined,
-      columnId: nextColumnId,
-    });
+    // Atualização assíncrona no Supabase com baseTask para diff parcial preciso
+    StorageService.updateTaskAsync(
+      taskId,
+      {
+        isArchived: false,
+        archivedAt: undefined,
+        columnId: nextColumnId,
+      },
+      {
+        ...taskToRestore,
+        isArchived: false,
+        archivedAt: undefined,
+        columnId: nextColumnId,
+        updatedAt: restoredAt,
+      },
+      {
+        expectedUpdatedAt: taskToRestore.updatedAt,
+        baseTask: taskToRestore,
+      }
+    );
 
     recordActivity('restaurou o card para o quadro', taskToRestore.title, taskToRestore.projectId, taskToRestore.id, {
       workspaceId: taskToRestore.workspaceId,

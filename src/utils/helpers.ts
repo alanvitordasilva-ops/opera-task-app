@@ -1358,12 +1358,8 @@ export function mergeProjectRecord(existing: Project, incoming: Project): Projec
   let incomingIsNewer: boolean;
   if (incomingVer > 0 && existingVer > 0 && incomingVer !== existingVer) {
     incomingIsNewer = incomingVer > existingVer;
-  } else if (incomingTs !== existingTs) {
-    incomingIsNewer = incomingTs > existingTs;
-  } else if (existingVer !== incomingVer) {
-    incomingIsNewer = incomingVer > existingVer;
   } else {
-    incomingIsNewer = true;
+    incomingIsNewer = incomingTs >= existingTs;
   }
 
   const winner = incomingIsNewer ? { ...existing, ...incoming } : { ...incoming, ...existing };

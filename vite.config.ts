@@ -725,16 +725,74 @@ function operataskRealtimePlugin() {
               }
 
               if (body.taskPatch && body.taskPatch.id && body.taskPatch.updates) {
-                const { id: patchTaskId, updates: patchUpdates, expectedUpdatedAt, fallbackTask } = body.taskPatch;
+                const { id: patchTaskId, updates: patchUpdates, expectedUpdatedAt, baseTask, fallbackTask } = body.taskPatch;
                 const existingIdx = (sharedCache.tasks || []).findIndex((t: any) => t?.id === patchTaskId);
                 if (existingIdx !== -1) {
                   const serverTask = sharedCache.tasks[existingIdx];
                   const serverMs = Date.parse(serverTask.updatedAt || serverTask.createdAt || '') || 0;
                   const expectedMs = expectedUpdatedAt ? Date.parse(expectedUpdatedAt) || 0 : 0;
                   if (expectedMs > 0 && serverMs > expectedMs + 50) {
-                    const conflictedFields = Object.keys(patchUpdates).filter(
-                      (k) => k !== 'updatedAt' && k !== 'id' && JSON.stringify(serverTask[k]) !== JSON.stringify(patchUpdates[k])
-                    );
+                    const ignored = new Set(['id', 'updatedAt', 'version', 'createdAt', 'activities']);
+                    const safeToApply: Record<string, any> = {};
+                    const conflictedFields: string[] = [];
+
+                    for (const key of Object.keys(patchUpdates)) {
+                      if (ignored.has(key)) continue;
+                      const localVal = patchUpdates[key];
+                      if (localVal === undefined) continue;
+                      const serverVal = serverTask[key];
+                      if (JSON.stringify(serverVal) === JSON.stringify(localVal)) continue;
+
+                      const hasBase = baseTask && typeof baseTask === 'object' && key in baseTask;
+                      const serverChangedField = hasBase
+                        ? JSON.stringify(baseTask[key]) !== JSON.stringify(serverVal)
+                        : true;
+
+                      if (!serverChangedField) {
+                        safeToApply[key] = localVal;
+                      } else if (key === 'checklist' && Array.isArray(localVal) && Array.isArray(serverVal)) {
+                        const mergedChecklist = mergeChecklistsServer(serverVal, localVal);
+                        if (JSON.stringify(mergedChecklist) !== JSON.stringify(serverVal)) {
+                          safeToApply.checklist = mergedChecklist;
+                        }
+                        conflictedFields.push('checklist');
+                      } else {
+                        conflictedFields.push(key);
+                      }
+                    }
+
+                    if (Object.keys(safeToApply).length > 0) {
+                      const nextUpdatedAt = new Date(Math.max(Date.now(), serverMs + 1)).toISOString();
+                      const mergedTask = {
+                        ...serverTask,
+                        ...safeToApply,
+                        updatedAt: nextUpdatedAt,
+                        ...(typeof serverTask.version === 'number' ? { version: serverTask.version + 1 } : {}),
+                      };
+                      sharedCache.tasks[existingIdx] = mergedTask;
+                      const version = bumpVersion();
+                      writeDb(sharedCache);
+                      broadcastWs({
+                        type: 'SYNC_UPDATE',
+                        entity: 'tasks',
+                        payload: sharedCache.tasks,
+                        version,
+                        clientId: body.clientId || undefined,
+                        actionMeta: { action: 'update_task', targetId: patchTaskId },
+                      });
+                      res.end(
+                        JSON.stringify({
+                          status: 'ok',
+                          conflict: conflictedFields.length > 0,
+                          conflictedFields,
+                          task: mergedTask,
+                          version,
+                          timestamp: new Date().toISOString(),
+                        })
+                      );
+                      return;
+                    }
+
                     res.end(
                       JSON.stringify({
                         status: 'ok',
@@ -754,6 +812,7 @@ function operataskRealtimePlugin() {
                       ? { checklist: mergeChecklistsServer(serverTask.checklist, patchUpdates.checklist) }
                       : {}),
                     updatedAt: nextUpdatedAt,
+                    ...(typeof serverTask.version === 'number' ? { version: serverTask.version + 1 } : {}),
                   };
                   sharedCache.tasks[existingIdx] = mergedTask;
                   const version = bumpVersion();

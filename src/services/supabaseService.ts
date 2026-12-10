@@ -821,7 +821,7 @@ export class SupabaseService {
       memberIds: parsedMembers,
       isArchived: Boolean(row?.is_archived),
       createdAt: row?.created_at || new Date().toISOString(),
-      updatedAt: row?.updated_at || row?.created_at || undefined,
+      updatedAt: row?.updated_at || undefined,
       version: typeof row?.version === 'number' ? row.version : undefined,
     };
   }
@@ -1003,10 +1003,11 @@ export class SupabaseService {
 
       const runSafeProjectUpdate = async (
         rowPayload: Record<string, any>,
-        guardUpdatedAt?: string | null
+        guard?: { updatedAt?: string | null; version?: number }
       ): Promise<{ data: any; error: any; matched: boolean }> => {
         let currentPayload = { ...rowPayload };
-        let useGuard = Boolean(guardUpdatedAt);
+        let useVersionGuard = typeof guard?.version === 'number';
+        let useTimeGuard = !useVersionGuard && Boolean(guard?.updatedAt);
         let lastError: any = null;
         for (let attempt = 0; attempt < 8; attempt++) {
           const meaningful = Object.keys(currentPayload).filter(
@@ -1016,8 +1017,10 @@ export class SupabaseService {
             return { data: null, error: null, matched: true };
           }
           let query = client.from('projects').update(currentPayload).eq('id', projectId);
-          if (useGuard && guardUpdatedAt) {
-            query = query.eq('updated_at', guardUpdatedAt);
+          if (useVersionGuard && typeof guard?.version === 'number') {
+            query = query.eq('version', guard.version);
+          } else if (useTimeGuard && guard?.updatedAt) {
+            query = query.eq('updated_at', guard.updatedAt);
           }
           const { data, error } = await query.select('*');
           if (!error) {
@@ -1026,8 +1029,13 @@ export class SupabaseService {
           }
           lastError = error;
           const badCol = this.extractUnknownColumn(error);
-          if (badCol === 'updated_at' && useGuard) {
-            useGuard = false;
+          if (badCol === 'version' && useVersionGuard) {
+            useVersionGuard = false;
+            delete currentPayload.version;
+            continue;
+          }
+          if (badCol === 'updated_at' && useTimeGuard) {
+            useTimeGuard = false;
             delete currentPayload.updated_at;
             continue;
           }
@@ -1044,15 +1052,12 @@ export class SupabaseService {
       let conflictedFields: string[] = [];
       let conflictDetected = false;
       let expectedMs = options?.expectedUpdatedAt ? Date.parse(options.expectedUpdatedAt) : NaN;
-      let expectedVersion = typeof options?.expectedVersion === 'number' ? options.expectedVersion : undefined;
+      const expectedVersion = typeof options?.expectedVersion === 'number' ? options.expectedVersion : undefined;
 
       // Controle otimista por timestamp/versão com até 2 rodadas de reconciliação CAS
       for (let casAttempt = 0; casAttempt < 2; casAttempt++) {
-        let serverRow: any = null;
-        if (!Number.isNaN(expectedMs) || expectedVersion !== undefined || casAttempt > 0) {
-          const sel = await client.from('projects').select('*').eq('id', projectId).maybeSingle();
-          if (!sel.error) serverRow = sel.data;
-        }
+        const sel = await client.from('projects').select('*').eq('id', projectId).maybeSingle();
+        const serverRow: any = !sel.error ? sel.data : null;
 
         let nextUpdatedAt = new Date().toISOString();
         let nextVersion: number | undefined;
@@ -1106,33 +1111,33 @@ export class SupabaseService {
           return { success: true, conflict: conflictDetected, conflictedFields };
         }
 
-        const guardTs = serverRow?.updated_at || null;
-        const { data, error, matched } = await runSafeProjectUpdate(rowPayload, guardTs);
+        // Na primeira tentativa aplica guarda CAS (preferindo versão inteira); na rodada final já reconciliada grava sem guarda string de timestamptz para evitar falso-negativo de formatação do Postgres
+        const casGuard =
+          casAttempt === 0 && serverRow
+            ? {
+                version: typeof serverRow.version === 'number' ? serverRow.version : undefined,
+                updatedAt: serverRow.updated_at || null,
+              }
+            : undefined;
+        const { data, error, matched } = await runSafeProjectUpdate(rowPayload, casGuard);
 
         if (!error && matched) {
           const mapped = data ? this.mapRowToProject(data) : undefined;
-          const normalizedReturned = mapped
-            ? {
-                ...mapped,
-                updatedAt: data?.updated_at || nextUpdatedAt,
-                version: typeof data?.version === 'number' ? data.version : nextVersion,
-              }
-            : undefined;
           return {
             success: true,
-            project: normalizedReturned,
+            project: mapped,
             conflict: conflictDetected,
             conflictedFields,
           };
         }
 
         if (!error && !matched) {
-          // Se usamos CAS guard e 0 linhas foram afetadas, outro usuário alterou no mesmo instante -> reconcilia!
-          if (guardTs && casAttempt === 0) {
+          // Se usamos CAS guard e 0 linhas foram afetadas, outro usuário alterou no mesmo instante (ou precisão de timestamptz divergiu) -> re-lê e reconcilia!
+          if (casGuard && casAttempt === 0) {
             expectedMs = 0;
             continue;
           }
-          // Se o projeto ainda não existia no Supabase (0 linhas afetadas), cria com o objeto completo
+          // Se o projeto ainda não existia no Supabase (0 linhas afetadas sem guarda), cria com o objeto completo
           if (fallbackFullProject) {
             const created = await this.createProject(fallbackFullProject, fallbackWorkspace);
             return { success: created.success, project: created.project, error: created.error };
@@ -2029,10 +2034,11 @@ export class SupabaseService {
       const runSafeUpdate = async (
         table: 'cards' | 'tasks',
         rowPayload: Record<string, any>,
-        guardUpdatedAt?: string | null
+        guard?: { updatedAt?: string | null; version?: number }
       ): Promise<{ data: any; error: any }> => {
         let currentUpdates = { ...rowPayload };
-        let useGuard = Boolean(guardUpdatedAt);
+        let useVersionGuard = typeof guard?.version === 'number';
+        let useTimeGuard = !useVersionGuard && Boolean(guard?.updatedAt);
         for (let attempt = 0; attempt < 12; attempt++) {
           const meaningful = Object.keys(currentUpdates).filter(
             (k) => k !== 'updated_at' && k !== 'version'
@@ -2041,15 +2047,22 @@ export class SupabaseService {
             return { data: null, error: null };
           }
           let query = client.from(table).update(currentUpdates).eq('id', taskId);
-          if (useGuard && guardUpdatedAt) {
-            query = query.eq('updated_at', guardUpdatedAt);
+          if (useVersionGuard && typeof guard?.version === 'number') {
+            query = query.eq('version', guard.version);
+          } else if (useTimeGuard && guard?.updatedAt) {
+            query = query.eq('updated_at', guard.updatedAt);
           }
           const res = await query.select().maybeSingle();
           if (!res.error) return res;
 
           const badCol = this.extractUnknownColumn(res.error);
-          if (badCol === 'updated_at' && useGuard) {
-            useGuard = false;
+          if (badCol === 'version' && useVersionGuard) {
+            useVersionGuard = false;
+            delete currentUpdates.version;
+            continue;
+          }
+          if (badCol === 'updated_at' && useTimeGuard) {
+            useTimeGuard = false;
             delete currentUpdates.updated_at;
             continue;
           }
@@ -2081,14 +2094,11 @@ export class SupabaseService {
         typeof options?.expectedVersion === 'number' ? options.expectedVersion : undefined;
 
       // Bloqueio otimista (CAS) com até 3 tentativas: garante que duas edições simultâneas
-      // nunca se sobrescrevam silenciosamente mesmo no mesmo milissegundo.
+      // nunca se sobrescrevam silenciosamente e que divergências de formatação de timestamptz nunca descartem edições válidas.
       for (let casAttempt = 0; casAttempt < 3; casAttempt++) {
-        let serverRow: any = null;
-        if (!Number.isNaN(expectedMs) || expectedVersion !== undefined || casAttempt > 0) {
-          const fetched = await fetchServerRow();
-          serverRow = fetched.row;
-          targetTable = fetched.table;
-        }
+        const fetched = await fetchServerRow();
+        const serverRow = fetched.row;
+        targetTable = fetched.table;
 
         if (serverRow) {
           const serverMs = serverRow.updated_at ? Date.parse(serverRow.updated_at) : NaN;
@@ -2153,15 +2163,22 @@ export class SupabaseService {
           return { success: true, conflict: conflictDetected, conflictedFields };
         }
 
-        const guardUpdatedAt = serverRow?.updated_at || null;
-        let { data, error } = await runSafeUpdate(targetTable, rowUpdates, guardUpdatedAt);
+        // Nas 2 primeiras rodadas aplica guarda CAS (preferindo versão inteira); na última rodada já reconciliada grava diretamente pelo id
+        const casGuard =
+          casAttempt < 2 && serverRow
+            ? {
+                version: typeof serverRow.version === 'number' ? serverRow.version : undefined,
+                updatedAt: serverRow.updated_at || null,
+              }
+            : undefined;
+        let { data, error } = await runSafeUpdate(targetTable, rowUpdates, casGuard);
 
         if (
           targetTable === 'cards' &&
           error &&
           (error.code === '42P01' || error.message?.includes('does not exist'))
         ) {
-          const fallback = await runSafeUpdate('tasks', rowUpdates, guardUpdatedAt);
+          const fallback = await runSafeUpdate('tasks', rowUpdates, casGuard);
           data = fallback.data;
           error = fallback.error;
         } else if (!error && data && targetTable === 'cards') {
@@ -2173,8 +2190,8 @@ export class SupabaseService {
           return { success: false, error: error.message };
         }
 
-        // Se a guarda CAS retornou null (outro usuário gravou no exato intervalo), re-lê e reconcilia!
-        if (!data && guardUpdatedAt && casAttempt < 2) {
+        // Se a guarda CAS retornou null (outro usuário gravou no intervalo ou formato de timestamptz divergiu), re-lê e reconcilia!
+        if (!data && casGuard && casAttempt < 2) {
           expectedMs = 0;
           continue;
         }
@@ -2290,12 +2307,12 @@ export class SupabaseService {
           Math.max(Date.now(), Number.isNaN(serverMs) ? 0 : serverMs + 1)
         ).toISOString();
 
-        // Envia EXCLUSIVAMENTE `checklist` e `updated_at` com guarda CAS (`eq('updated_at', serverUpdatedAt)`)
+        // Envia EXCLUSIVAMENTE `checklist` e `updated_at` com guarda CAS (`eq('updated_at', serverUpdatedAt)`) nas 2 primeiras tentativas
         let updQuery = client
           .from(table)
           .update({ checklist: nextChecklist, updated_at: nextUpdatedAt })
           .eq('id', taskId);
-        if (serverUpdatedAt) {
+        if (serverUpdatedAt && attempt < 2) {
           updQuery = updQuery.eq('updated_at', serverUpdatedAt);
         }
         const { data, error } = await updQuery.select().maybeSingle();
