@@ -2003,6 +2003,11 @@ export const StorageService = {
     clearProjectDeleted(project.id);
 
     const parentWorkspace = this.getWorkspaces().find((w) => w.id === project.workspaceId);
+    const wsMemberIds = (parentWorkspace?.members || []).map((m) => m.userId).filter(Boolean);
+    const mergedMemberIds = Array.from(
+      new Set([...(Array.isArray(project.memberIds) ? project.memberIds : []), ...wsMemberIds])
+    );
+    const nowIso = getMonotonicIsoTimestamp(project.updatedAt, project.createdAt);
     const enrichedProject: Project = {
       ...project,
       tenantId:
@@ -2010,8 +2015,10 @@ export const StorageService = {
         parentWorkspace?.tenantId ||
         parentWorkspace?.companyId ||
         undefined,
-      createdAt: project.createdAt || new Date().toISOString(),
-      updatedAt: project.updatedAt || new Date().toISOString(),
+      memberIds: mergedMemberIds,
+      isArchived: Boolean(project.isArchived),
+      createdAt: project.createdAt || nowIso,
+      updatedAt: nowIso,
     };
 
     // 1. Gravação local síncrona imediata + IndexedDB (sobrevive a refresh instantâneo)
@@ -2054,9 +2061,10 @@ export const StorageService = {
         .catch(() => {});
     }
 
-    // 4. Persistência direta no Supabase com auto-recuperação de FK do workspace pai e reenvio offline
+    // 4. Persistência direta no Supabase com proteção anti-corrida, auto-recuperação de FK e reenvio offline
     if (SupabaseService.isConfigured()) {
       emitSaveStatus({ state: 'saving' });
+      inFlightProjectMutations.set(enrichedProject.id, Date.now());
       try {
         const cloudRes = await SupabaseService.createProject(enrichedProject, parentWorkspace);
         if (cloudRes.success) {
@@ -2065,6 +2073,11 @@ export const StorageService = {
           const merged = [...latest.filter((p) => p.id !== savedProject.id), savedProject];
           localStorage.setItem(STORAGE_KEYS.PROJECTS, JSON.stringify(merged));
           writeIndexedDB(STORAGE_KEYS.PROJECTS, merged).catch(() => {});
+          RealtimeService.broadcast('projects', [savedProject], {
+            action: 'create_project',
+            targetId: savedProject.id,
+            userName: savedProject.name,
+          });
           emitSaveStatus({ state: 'saved', lastSavedAt: new Date().toISOString() });
           return { success: true, project: savedProject };
         }
@@ -2079,6 +2092,8 @@ export const StorageService = {
         console.warn('[StorageService] Falha ao criar projeto no Supabase:', e);
         emitSaveStatus({ state: 'error', errorMessage: errMsg });
         return { success: false, project: enrichedProject, error: errMsg };
+      } finally {
+        inFlightProjectMutations.delete(enrichedProject.id);
       }
     }
 
@@ -2089,168 +2104,346 @@ export const StorageService = {
   /**
    * Duplicar Projeto / Quadro com todos os seus cards de forma atômica:
    * 1. Grava projetos + cards imediatamente no localStorage/IndexedDB e servidor
-   * 2. Persiste o novo projeto no Supabase ANTES de inserir os cards em lote (evita violação de FK)
+   * 2. Faz broadcast delta compacto (projeto primeiro, cards em lotes compactos) para todos os usuários do workspace
+   * 3. Persiste o novo projeto no Supabase ANTES de inserir os cards em lote, com fila de reenvio para qualquer falha
    */
   async duplicateProjectWithTasksAsync(
     newProj: Project,
     clonedTasks: Task[]
   ): Promise<{ success: boolean; project: Project; tasks: Task[] }> {
     clearProjectDeleted(newProj.id);
-    clonedTasks.forEach((t) => clearTaskDeleted(t.id));
+    const parentWorkspace = this.getWorkspaces().find((w) => w.id === newProj.workspaceId);
+    const wsMemberIds = (parentWorkspace?.members || []).map((m) => m.userId).filter(Boolean);
+    const mergedMemberIds = Array.from(
+      new Set([...(Array.isArray(newProj.memberIds) ? newProj.memberIds : []), ...wsMemberIds])
+    );
+    const nowIso = getMonotonicIsoTimestamp(newProj.updatedAt, newProj.createdAt);
+    const enrichedProj: Project = {
+      ...newProj,
+      tenantId:
+        newProj.tenantId ||
+        parentWorkspace?.tenantId ||
+        parentWorkspace?.companyId ||
+        undefined,
+      columns: dedupeColumnsById(newProj.columns),
+      memberIds: mergedMemberIds,
+      isArchived: false,
+      createdAt: newProj.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+
+    const normalizedClonedTasks: Task[] = clonedTasks.map((t) => {
+      clearTaskDeleted(t.id);
+      return {
+        ...t,
+        workspaceId: enrichedProj.workspaceId,
+        projectId: enrichedProj.id,
+        isArchived: false,
+        isInStock: false,
+        createdAt: t.createdAt || nowIso,
+        updatedAt: t.updatedAt || nowIso,
+      };
+    });
 
     // 1. Gravação local síncrona e imediata (sobrevive a refresh instantâneo)
     const currentProjects = this.getProjects();
-    const nextProjects = [...currentProjects.filter((p) => p.id !== newProj.id), newProj];
+    const nextProjects = [...currentProjects.filter((p) => p.id !== enrichedProj.id), enrichedProj];
     localStorage.setItem(STORAGE_KEYS.PROJECTS, JSON.stringify(nextProjects));
     writeIndexedDB(STORAGE_KEYS.PROJECTS, nextProjects).catch(() => {});
 
-    const newTaskIds = new Set(clonedTasks.map((t) => t.id));
+    const newTaskIds = new Set(normalizedClonedTasks.map((t) => t.id));
     const currentTasks = this.getTasks();
     const nextTasks =
-      clonedTasks.length > 0
-        ? [...clonedTasks, ...currentTasks.filter((t) => !newTaskIds.has(t.id))]
+      normalizedClonedTasks.length > 0
+        ? [...normalizedClonedTasks, ...currentTasks.filter((t) => !newTaskIds.has(t.id))]
         : currentTasks;
-    if (clonedTasks.length > 0) {
+    if (normalizedClonedTasks.length > 0) {
       localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(nextTasks));
       writeIndexedDB(STORAGE_KEYS.TASKS, nextTasks).catch(() => {});
     }
 
-    // 2. Broadcast em tempo real
-    RealtimeService.broadcast('projects', nextProjects, {
+    // 2. Broadcast delta compacto em tempo real (projeto primeiro, depois cards em lotes <= 24KB)
+    RealtimeService.broadcast('projects', [enrichedProj], {
       action: 'duplicate_project',
-      targetId: newProj.id,
-      userName: newProj.name,
+      targetId: enrichedProj.id,
+      userName: enrichedProj.name,
     });
-    if (clonedTasks.length > 0) {
-      RealtimeService.broadcast('tasks', nextTasks, {
+    if (normalizedClonedTasks.length > 0) {
+      RealtimeService.broadcastTasksChunked(normalizedClonedTasks, {
         action: 'create_tasks_batch',
-        targetId: newProj.id,
+        targetId: enrichedProj.id,
       });
     }
 
-    // 3. Persistência atômica no servidor central (/api/sync/state) com payload delta compacto para keepalive sobreviver a F5 imediato
+    // 3. Persistência atômica no servidor central (/api/sync/state) com payload delta compacto
     if (typeof window !== 'undefined' && isServerApiAvailable()) {
       const payloadStr = JSON.stringify({
-        projects: [newProj],
-        tasks: clonedTasks,
+        projects: [enrichedProj],
+        tasks: normalizedClonedTasks,
         clientId: RealtimeService.getClientId(),
         action: 'duplicate_project',
       });
       fetch('/api/sync/state', {
         method: 'POST',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: payloadStr,
         keepalive: payloadStr.length < 60000,
-      }).catch(() => {});
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            const json = await res.json().catch(() => null);
+            if (json?.version) RealtimeService.updateKnownServerVersion(Number(json.version));
+          }
+        })
+        .catch(() => {});
     }
 
-    // 4. Persistência sequencial no Supabase: primeiro o projeto pai (com workspace pai), depois os cards em lote
+    // 4. Persistência sequencial no Supabase: primeiro o projeto pai (com workspace pai), depois os cards em lotes
     if (SupabaseService.isConfigured()) {
       emitSaveStatus({ state: 'saving' });
+      inFlightProjectMutations.set(enrichedProj.id, Date.now());
+      normalizedClonedTasks.forEach((t) => inFlightTaskMutations.set(t.id, Date.now()));
       try {
-        const parentWorkspace = this.getWorkspaces().find((w) => w.id === newProj.workspaceId);
-        await SupabaseService.createProject(newProj, parentWorkspace);
-        if (clonedTasks.length > 0) {
-          const batchRes = await SupabaseService.createTasksBatch(clonedTasks, newProj);
-          if (batchRes.success && batchRes.tasks.length > 0) {
+        const projRes = await SupabaseService.createProject(enrichedProj, parentWorkspace);
+        const confirmedProj = projRes.project || enrichedProj;
+        if (!projRes.success) {
+          enqueuePendingSync({ type: 'create_project', id: enrichedProj.id, payload: { project: enrichedProj } });
+        } else {
+          RealtimeService.broadcast('projects', [confirmedProj], {
+            action: 'duplicate_project',
+            targetId: confirmedProj.id,
+            userName: confirmedProj.name,
+          });
+        }
+
+        if (normalizedClonedTasks.length > 0) {
+          const batchRes = await SupabaseService.createTasksBatch(
+            normalizedClonedTasks,
+            confirmedProj,
+            parentWorkspace
+          );
+          if (batchRes.tasks.length > 0) {
             const latest = this.getTasks();
             const updatedList = mergeTaskLists(latest, batchRes.tasks, getDeletedTaskIds());
             localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(updatedList));
             writeIndexedDB(STORAGE_KEYS.TASKS, updatedList).catch(() => {});
+            RealtimeService.broadcastTasksChunked(batchRes.tasks, {
+              action: 'create_tasks_batch',
+              targetId: confirmedProj.id,
+            });
+          }
+          if (Array.isArray(batchRes.failedTasks) && batchRes.failedTasks.length > 0) {
+            batchRes.failedTasks.forEach((ft) => {
+              enqueuePendingSync({ type: 'create_task', id: ft.id, payload: { task: ft } });
+            });
+          } else if (!batchRes.success && batchRes.tasks.length === 0) {
+            normalizedClonedTasks.forEach((ft) => {
+              enqueuePendingSync({ type: 'create_task', id: ft.id, payload: { task: ft } });
+            });
           }
         }
         emitSaveStatus({ state: 'saved', lastSavedAt: new Date().toISOString() });
       } catch (e: any) {
+        enqueuePendingSync({ type: 'create_project', id: enrichedProj.id, payload: { project: enrichedProj } });
+        normalizedClonedTasks.forEach((ft) => {
+          enqueuePendingSync({ type: 'create_task', id: ft.id, payload: { task: ft } });
+        });
         console.warn('[StorageService] Erro ao duplicar quadro com cards no Supabase:', e);
         emitSaveStatus({ state: 'error', errorMessage: e?.message || 'Erro ao sincronizar duplicação.' });
+      } finally {
+        inFlightProjectMutations.delete(enrichedProj.id);
+        normalizedClonedTasks.forEach((t) => inFlightTaskMutations.delete(t.id));
       }
     }
 
-    return { success: true, project: newProj, tasks: clonedTasks };
+    return { success: true, project: enrichedProj, tasks: normalizedClonedTasks };
   },
 
   /**
    * Duplicar Coluna com todos os seus cards de forma atômica:
    * 1. Grava colunas atualizadas + cards imediatamente no localStorage/IndexedDB e servidor
-   * 2. Atualiza o projeto no Supabase ANTES de inserir os cards clonados em lote
+   * 2. Faz broadcast delta compacto (projeto atualizado primeiro, cards clonados em lotes <= 24KB)
+   * 3. Atualiza o projeto no Supabase ANTES de inserir os cards clonados em lote, com fila de reenvio
    */
   async duplicateColumnWithTasksAsync(
     projectId: string,
     updatedColumns: BoardColumn[],
     clonedTasks: Task[]
   ): Promise<{ success: boolean; tasks: Task[] }> {
-    clonedTasks.forEach((t) => clearTaskDeleted(t.id));
+    const dedupedColumns = dedupeColumnsById(updatedColumns);
 
     // 1. Gravação local síncrona e imediata
     const currentProjects = this.getProjects();
+    const targetProjBefore = currentProjects.find((p) => p.id === projectId);
+    const nextUpdatedAt = getMonotonicIsoTimestamp(
+      targetProjBefore?.updatedAt,
+      targetProjBefore?.createdAt
+    );
+    const nextVersion =
+      typeof targetProjBefore?.version === 'number' ? targetProjBefore.version + 1 : undefined;
     const nextProjects = currentProjects.map((p) =>
-      p.id === projectId ? { ...p, columns: updatedColumns } : p
+      p.id === projectId
+        ? {
+            ...p,
+            columns: dedupedColumns,
+            updatedAt: nextUpdatedAt,
+            ...(nextVersion !== undefined ? { version: nextVersion } : {}),
+          }
+        : p
     );
     const updatedProject = nextProjects.find((p) => p.id === projectId);
     localStorage.setItem(STORAGE_KEYS.PROJECTS, JSON.stringify(nextProjects));
     writeIndexedDB(STORAGE_KEYS.PROJECTS, nextProjects).catch(() => {});
 
-    const newTaskIds = new Set(clonedTasks.map((t) => t.id));
+    const normalizedClonedTasks: Task[] = clonedTasks.map((t) => {
+      clearTaskDeleted(t.id);
+      return {
+        ...t,
+        workspaceId: updatedProject?.workspaceId || t.workspaceId,
+        projectId,
+        isArchived: false,
+        isInStock: false,
+        createdAt: t.createdAt || nextUpdatedAt,
+        updatedAt: t.updatedAt || nextUpdatedAt,
+      };
+    });
+
+    const newTaskIds = new Set(normalizedClonedTasks.map((t) => t.id));
     const currentTasks = this.getTasks();
     const nextTasks =
-      clonedTasks.length > 0
-        ? [...clonedTasks, ...currentTasks.filter((t) => !newTaskIds.has(t.id))]
+      normalizedClonedTasks.length > 0
+        ? [...normalizedClonedTasks, ...currentTasks.filter((t) => !newTaskIds.has(t.id))]
         : currentTasks;
-    if (clonedTasks.length > 0) {
+    if (normalizedClonedTasks.length > 0) {
       localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(nextTasks));
       writeIndexedDB(STORAGE_KEYS.TASKS, nextTasks).catch(() => {});
     }
 
-    // 2. Broadcast em tempo real
-    RealtimeService.broadcast('projects', nextProjects, {
-      action: 'update_project',
-      targetId: projectId,
-    });
-    if (clonedTasks.length > 0) {
-      RealtimeService.broadcast('tasks', nextTasks, {
+    // 2. Broadcast delta compacto em tempo real (projeto com nova coluna primeiro, depois cards em lotes <= 24KB)
+    if (updatedProject) {
+      RealtimeService.broadcast('projects', [updatedProject], {
+        action: 'update_project',
+        targetId: projectId,
+      });
+    }
+    if (normalizedClonedTasks.length > 0) {
+      RealtimeService.broadcastTasksChunked(normalizedClonedTasks, {
         action: 'create_tasks_batch',
         targetId: projectId,
       });
     }
 
-    // 3. Persistência atômica no servidor central (/api/sync/state) com payload delta compacto para keepalive sobreviver a F5 imediato
+    // 3. Persistência atômica no servidor central (/api/sync/state) com payload delta compacto
     if (typeof window !== 'undefined' && isServerApiAvailable()) {
       const payloadStr = JSON.stringify({
         projects: updatedProject ? [updatedProject] : nextProjects,
-        tasks: clonedTasks,
+        tasks: normalizedClonedTasks,
         clientId: RealtimeService.getClientId(),
         action: 'duplicate_column',
       });
       fetch('/api/sync/state', {
         method: 'POST',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: payloadStr,
         keepalive: payloadStr.length < 60000,
-      }).catch(() => {});
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            const json = await res.json().catch(() => null);
+            if (json?.version) RealtimeService.updateKnownServerVersion(Number(json.version));
+          }
+        })
+        .catch(() => {});
     }
 
-    // 4. Persistência sequencial no Supabase: primeiro as colunas do projeto, depois os cards em lote
+    // 4. Persistência sequencial no Supabase: primeiro as colunas do projeto, depois os cards em lotes
     if (SupabaseService.isConfigured()) {
       emitSaveStatus({ state: 'saving' });
+      inFlightProjectMutations.set(projectId, Date.now());
+      normalizedClonedTasks.forEach((t) => inFlightTaskMutations.set(t.id, Date.now()));
       try {
-        await SupabaseService.updateProject(projectId, { columns: updatedColumns }, updatedProject);
-        if (clonedTasks.length > 0) {
-          const batchRes = await SupabaseService.createTasksBatch(clonedTasks, updatedProject);
-          if (batchRes.success && batchRes.tasks.length > 0) {
+        const parentWorkspace = updatedProject
+          ? this.getWorkspaces().find((w) => w.id === updatedProject.workspaceId)
+          : undefined;
+        const projRes = await SupabaseService.updateProject(
+          projectId,
+          { columns: dedupedColumns, updatedAt: nextUpdatedAt },
+          updatedProject,
+          parentWorkspace,
+          {
+            expectedUpdatedAt: targetProjBefore?.updatedAt,
+            expectedVersion: targetProjBefore?.version,
+            baseProject: targetProjBefore,
+          }
+        );
+
+        const confirmedProject = projRes.project || updatedProject;
+        if (projRes.success && projRes.project) {
+          const latestProjects = this.getProjects();
+          const reconciledProjects = latestProjects.map((p) =>
+            p.id === projectId ? projRes.project! : p
+          );
+          localStorage.setItem(STORAGE_KEYS.PROJECTS, JSON.stringify(reconciledProjects));
+          writeIndexedDB(STORAGE_KEYS.PROJECTS, reconciledProjects).catch(() => {});
+          RealtimeService.broadcast('projects', [projRes.project], {
+            action: 'update_project',
+            targetId: projectId,
+          });
+        } else if (!projRes.success) {
+          enqueuePendingSync({
+            type: 'update_project',
+            id: projectId,
+            payload: { updates: { columns: dedupedColumns, updatedAt: nextUpdatedAt } },
+          });
+        }
+
+        if (normalizedClonedTasks.length > 0) {
+          const batchRes = await SupabaseService.createTasksBatch(
+            normalizedClonedTasks,
+            confirmedProject,
+            parentWorkspace
+          );
+          if (batchRes.tasks.length > 0) {
             const latest = this.getTasks();
             const updatedList = mergeTaskLists(latest, batchRes.tasks, getDeletedTaskIds());
             localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(updatedList));
             writeIndexedDB(STORAGE_KEYS.TASKS, updatedList).catch(() => {});
+            RealtimeService.broadcastTasksChunked(batchRes.tasks, {
+              action: 'create_tasks_batch',
+              targetId: projectId,
+            });
+          }
+          if (Array.isArray(batchRes.failedTasks) && batchRes.failedTasks.length > 0) {
+            batchRes.failedTasks.forEach((ft) => {
+              enqueuePendingSync({ type: 'create_task', id: ft.id, payload: { task: ft } });
+            });
+          } else if (!batchRes.success && batchRes.tasks.length === 0) {
+            normalizedClonedTasks.forEach((ft) => {
+              enqueuePendingSync({ type: 'create_task', id: ft.id, payload: { task: ft } });
+            });
           }
         }
         emitSaveStatus({ state: 'saved', lastSavedAt: new Date().toISOString() });
       } catch (e: any) {
+        enqueuePendingSync({
+          type: 'update_project',
+          id: projectId,
+          payload: { updates: { columns: dedupedColumns, updatedAt: nextUpdatedAt } },
+        });
+        normalizedClonedTasks.forEach((ft) => {
+          enqueuePendingSync({ type: 'create_task', id: ft.id, payload: { task: ft } });
+        });
         console.warn('[StorageService] Erro ao duplicar coluna com cards no Supabase:', e);
         emitSaveStatus({ state: 'error', errorMessage: e?.message || 'Erro ao sincronizar coluna duplicada.' });
+      } finally {
+        inFlightProjectMutations.delete(projectId);
+        normalizedClonedTasks.forEach((t) => inFlightTaskMutations.delete(t.id));
       }
     }
 
-    return { success: true, tasks: clonedTasks };
+    return { success: true, tasks: normalizedClonedTasks };
   },
 
   /**
@@ -3944,7 +4137,7 @@ export const StorageService = {
     writeIndexedDB(STORAGE_KEYS.TASKS, nextList).catch(() => {});
 
     // 2. Broadcast delta compacto (apenas o card criado) + persistência delta com keepalive
-    RealtimeService.broadcast('tasks', [normalizedTask], {
+    RealtimeService.broadcastTasksChunked([normalizedTask], {
       action: 'create_task',
       targetId: normalizedTask.id,
     });
@@ -3971,8 +4164,9 @@ export const StorageService = {
         .catch(() => {});
     }
 
-    // 3. Persiste diretamente no Supabase se configurado (com auto-recuperação de FK e reenvio offline)
+    // 3. Persiste diretamente no Supabase se configurado (com proteção in-flight, auto-recuperação de FK e reenvio offline)
     if (SupabaseService.isConfigured()) {
+      inFlightTaskMutations.set(normalizedTask.id, Date.now());
       try {
         const fallbackProject = this.getProjects().find((p) => p.id === normalizedTask.projectId);
         const fallbackWorkspace = this.getWorkspaces().find((w) => w.id === normalizedTask.workspaceId);
@@ -3989,6 +4183,8 @@ export const StorageService = {
       } catch (e) {
         enqueuePendingSync({ type: 'create_task', id: normalizedTask.id, payload: { task: normalizedTask } });
         console.warn('[StorageService] Erro ao criar tarefa no Supabase:', e);
+      } finally {
+        inFlightTaskMutations.delete(normalizedTask.id);
       }
     }
     return { success: true, task: normalizedTask };
@@ -4010,22 +4206,60 @@ export const StorageService = {
     const current = this.getTasks();
     const nextList = [...newTasks, ...current.filter((t) => !newIds.has(t.id))];
 
-    this.saveTasks(nextList, true, { action: 'create_tasks_batch', skipCloudPush: true });
+    localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(nextList));
+    writeIndexedDB(STORAGE_KEYS.TASKS, nextList).catch(() => {});
+    RealtimeService.broadcastTasksChunked(newTasks, {
+      action: 'create_tasks_batch',
+      targetId: newTasks[0]?.projectId,
+    });
+
+    if (typeof window !== 'undefined' && isServerApiAvailable()) {
+      const deltaPayload = JSON.stringify({
+        tasks: newTasks,
+        clientId: RealtimeService.getClientId(),
+        action: 'create_tasks_batch',
+      });
+      fetch('/api/sync/state', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: deltaPayload,
+        keepalive: deltaPayload.length < 60000,
+      }).catch(() => {});
+    }
 
     if (SupabaseService.isConfigured()) {
+      newTasks.forEach((t) => inFlightTaskMutations.set(t.id, Date.now()));
       try {
         const parentProj =
           fallbackProject ||
           this.getProjects().find((p) => p.id === newTasks[0]?.projectId);
-        const batchRes = await SupabaseService.createTasksBatch(newTasks, parentProj);
-        if (batchRes.success && batchRes.tasks.length > 0) {
+        const parentWs = this.getWorkspaces().find(
+          (w) => w.id === (parentProj?.workspaceId || newTasks[0]?.workspaceId)
+        );
+        const batchRes = await SupabaseService.createTasksBatch(newTasks, parentProj, parentWs);
+        if (batchRes.tasks.length > 0) {
           const latest = this.getTasks();
           const updatedList = mergeTaskLists(latest, batchRes.tasks, getDeletedTaskIds());
           localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(updatedList));
           writeIndexedDB(STORAGE_KEYS.TASKS, updatedList).catch(() => {});
+          RealtimeService.broadcastTasksChunked(batchRes.tasks, {
+            action: 'create_tasks_batch',
+            targetId: parentProj?.id || newTasks[0]?.projectId,
+          });
+        }
+        if (Array.isArray(batchRes.failedTasks) && batchRes.failedTasks.length > 0) {
+          batchRes.failedTasks.forEach((ft) => {
+            enqueuePendingSync({ type: 'create_task', id: ft.id, payload: { task: ft } });
+          });
         }
       } catch (e) {
+        newTasks.forEach((ft) => {
+          enqueuePendingSync({ type: 'create_task', id: ft.id, payload: { task: ft } });
+        });
         console.warn('[StorageService] Erro ao criar lote de tarefas no Supabase:', e);
+      } finally {
+        newTasks.forEach((t) => inFlightTaskMutations.delete(t.id));
       }
     }
 
@@ -4518,39 +4752,70 @@ export const StorageService = {
   /**
    * Excluir lote de tarefas (ex: cards de coluna excluída nas configurações do quadro)
    */
-  async batchDeleteTasksAsync(taskIds: string[]): Promise<{ success: boolean }> {
+  async batchDeleteTasksAsync(
+    taskIds: string[],
+    columnScope?: { projectId: string; columnId: string }
+  ): Promise<{ success: boolean }> {
     const uniqueIds = Array.from(new Set(taskIds.filter(Boolean)));
-    if (uniqueIds.length === 0) return { success: true };
+    if (uniqueIds.length === 0 && !columnScope) return { success: true };
 
     uniqueIds.forEach((id) => markTaskDeleted(id));
     const deleteSet = new Set(uniqueIds);
     const current = this.getTasks();
-    const filtered = current.filter((t) => !deleteSet.has(t.id));
-
-    this.saveTasks(filtered, true, {
-      action: 'delete_task_batch',
-      replaceAll: true,
-      deletedTaskIds: uniqueIds,
-      skipCloudPush: true,
+    const filtered = current.filter((t) => {
+      if (deleteSet.has(t.id)) return false;
+      if (columnScope && t.projectId === columnScope.projectId && t.columnId === columnScope.columnId) {
+        markTaskDeleted(t.id);
+        return false;
+      }
+      return true;
     });
 
-    if (typeof window !== 'undefined' && isServerApiAvailable()) {
-      const deltaPayload = JSON.stringify({
-        deletedTaskIds: uniqueIds,
-        clientId: RealtimeService.getClientId(),
+    const allDeletedIds = Array.from(
+      new Set([
+        ...uniqueIds,
+        ...current
+          .filter(
+            (t) =>
+              columnScope &&
+              t.projectId === columnScope.projectId &&
+              t.columnId === columnScope.columnId
+          )
+          .map((t) => t.id),
+      ])
+    );
+
+    if (allDeletedIds.length > 0) {
+      this.saveTasks(filtered, true, {
         action: 'delete_task_batch',
+        replaceAll: true,
+        deletedTaskIds: allDeletedIds,
+        skipCloudPush: true,
       });
-      fetch('/api/sync/state', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: deltaPayload,
-        keepalive: deltaPayload.length < 60000,
-      }).catch(() => {});
+
+      if (typeof window !== 'undefined' && isServerApiAvailable()) {
+        const deltaPayload = JSON.stringify({
+          deletedTaskIds: allDeletedIds,
+          clientId: RealtimeService.getClientId(),
+          action: 'delete_task_batch',
+        });
+        fetch('/api/sync/state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: deltaPayload,
+          keepalive: deltaPayload.length < 60000,
+        }).catch(() => {});
+      }
     }
 
     if (SupabaseService.isConfigured()) {
       try {
-        await SupabaseService.deleteTasksBatch(uniqueIds);
+        if (allDeletedIds.length > 0) {
+          await SupabaseService.deleteTasksBatch(allDeletedIds);
+        }
+        if (columnScope) {
+          await SupabaseService.deleteTasksByColumn(columnScope.projectId, columnScope.columnId);
+        }
       } catch (e) {
         console.warn('[StorageService] Erro ao excluir lote de tarefas no Supabase:', e);
       }

@@ -1467,7 +1467,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                                     type: 'column',
                                     id: col.id,
                                     name: col.title,
-                                    message: `Tem certeza que deseja excluir a coluna "${col.title}"? As tarefas desta coluna serão transferidas para outra coluna ou removidas. Esta ação não pode ser desfeita.`,
+                                    message: `Tem certeza que deseja excluir o quadro "${col.title}"? Todos os cards pertencentes a ele serão excluídos permanentemente. Esta ação não pode ser desfeita.`,
                                   });
                                 }}
                                 className="w-full px-3 py-1.5 text-xs text-left text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-2 transition-colors font-medium cursor-pointer"

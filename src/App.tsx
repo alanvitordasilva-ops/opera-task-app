@@ -312,6 +312,10 @@ export default function App() {
 
     StorageService.setAuthenticated(true);
     setIsAuthenticated(true);
+    setAssigneeFilter('all');
+    setPriorityFilter('all');
+    setSelectedTagId('all');
+    setSearchQuery('');
 
     // Carregar projetos, tarefas e clientes do armazenamento sincronizado e da nuvem (todos os workspaces para Master)
     const finalActiveWs = resolvedActiveWs;
@@ -364,6 +368,8 @@ export default function App() {
       currentWorkspace.id,
       currentUser.id
     );
+    remoteSyncSkipRef.current.projects = true;
+    remoteSyncSkipRef.current.tasks = true;
     setProjects((prev) => [...prev, project]);
     setTasks((prev) => [...prev, ...sampleTasks]);
     setSelectedProjectId(project.id);
@@ -2593,6 +2599,7 @@ export default function App() {
       updatedAt: new Date().toISOString(),
     };
 
+    remoteSyncSkipRef.current.tasks = true;
     setTasks((prev) => [newTask, ...prev]);
 
     // Criação assíncrona na nuvem do Supabase
@@ -2874,6 +2881,10 @@ export default function App() {
       setCurrentWorkspace(ws);
       StorageService.setCurrentWorkspaceId(ws.id);
       setSelectedProjectId('all');
+      setAssigneeFilter('all');
+      setPriorityFilter('all');
+      setSelectedTagId('all');
+      setSearchQuery('');
     }
   };
 
@@ -3506,6 +3517,7 @@ export default function App() {
         }
       });
 
+      remoteSyncSkipRef.current.projects = true;
       setProjects((prev) => [...prev.filter((p) => p.id !== newProj.id), newProj]);
       setSelectedProjectId(newProj.id);
       if (viewMode !== 'kanban' && viewMode !== 'list') {
@@ -3546,6 +3558,8 @@ export default function App() {
       return;
     }
 
+    remoteSyncSkipRef.current.projects = true;
+    remoteSyncSkipRef.current.tasks = true;
     setProjects((prev) => prev.filter((p) => p.id !== projectId));
     setTasks((prev) => prev.filter((t) => t.projectId !== projectId));
     if (selectedProjectId === projectId) setSelectedProjectId('all');
@@ -3562,7 +3576,7 @@ export default function App() {
   const handleDeleteColumn = (
     columnId: string,
     targetProjectId?: string,
-    deleteTasksWithColumn = false
+    deleteTasksWithColumn = true
   ) => {
     const targetProj = targetProjectId
       ? projects.find((p) => p.id === targetProjectId) || activeProject
@@ -3603,15 +3617,36 @@ export default function App() {
     const remainingCols = targetProj.columns.filter((c) => c.id !== columnId);
     const fallbackCol = remainingCols.find((c) => !c.isArchived) || remainingCols[0];
 
-    if (deleteTasksWithColumn || !fallbackCol) {
-      const orphanedIds = tasks
-        .filter((t) => t.projectId === targetProj.id && t.columnId === columnId)
-        .map((t) => t.id);
-      if (orphanedIds.length > 0) {
-        const orphanSet = new Set(orphanedIds);
-        setTasks((prev) => prev.filter((t) => !orphanSet.has(t.id)));
-        StorageService.batchDeleteTasksAsync(orphanedIds);
-      }
+    // Sempre exclui os cards pertencentes ao quadro/coluna excluído (impedindo que cards de um quadro duplicado retornem para o quadro de origem)
+    const shouldDeleteCards =
+      deleteTasksWithColumn ||
+      !fallbackCol ||
+      Boolean(deletedCol?.duplicatedFromColumnId) ||
+      Boolean(deletedCol?.title?.includes('(Cópia)'));
+
+    if (shouldDeleteCards) {
+      const allKnownTasks = [...tasksRef.current, ...tasks, ...StorageService.getTasks()];
+      const orphanedIds = Array.from(
+        new Set(
+          allKnownTasks
+            .filter((t) => t && t.projectId === targetProj.id && t.columnId === columnId)
+            .map((t) => t.id)
+        )
+      );
+      const orphanSet = new Set(orphanedIds);
+      remoteSyncSkipRef.current.tasks = true;
+      setTasks((prev) =>
+        prev.filter((t) => !orphanSet.has(t.id) && !(t.projectId === targetProj.id && t.columnId === columnId))
+      );
+      setTaskToEdit((curr) =>
+        curr && (orphanSet.has(curr.id) || (curr.projectId === targetProj.id && curr.columnId === columnId))
+          ? null
+          : curr
+      );
+      StorageService.batchDeleteTasksAsync(orphanedIds, {
+        projectId: targetProj.id,
+        columnId,
+      });
     } else {
       // Move tarefas do quadro excluído para o quadro remanescente e persiste no servidor/Supabase
       const movedAt = new Date().toISOString();
@@ -3619,6 +3654,7 @@ export default function App() {
         (t) => t.projectId === targetProj.id && t.columnId === columnId
       );
       if (tasksToMove.length > 0) {
+        remoteSyncSkipRef.current.tasks = true;
         setTasks((prev) =>
           prev.map((t) =>
             t.projectId === targetProj.id && t.columnId === columnId
@@ -3639,7 +3675,7 @@ export default function App() {
       Date.parse(targetProj.createdAt || '') || 0
     );
     const delUpdatedAt = new Date(Math.max(Date.now(), delBaseTs + 1)).toISOString();
-    const delVersion = typeof targetProj.version === 'number' ? targetProj.version + 1 : 2;
+    const delVersion = typeof targetProj.version === 'number' ? targetProj.version + 1 : undefined;
 
     remoteSyncSkipRef.current.projects = true;
     setProjects((prev) =>
@@ -3649,7 +3685,7 @@ export default function App() {
               ...p,
               columns: updatedColumns,
               updatedAt: delUpdatedAt,
-              version: delVersion,
+              ...(delVersion !== undefined ? { version: delVersion } : {}),
             }
           : p
       )
@@ -3657,7 +3693,7 @@ export default function App() {
     StorageService.updateProjectAsync(targetProj.id, { columns: updatedColumns }, 'delete_column', {
       baseProject: targetProj,
       updatedAt: delUpdatedAt,
-      version: delVersion,
+      ...(delVersion !== undefined ? { version: delVersion } : {}),
     }).then((res) => {
       if (res?.success && res.project && !res.conflict) {
         remoteSyncSkipRef.current.projects = true;
@@ -3676,8 +3712,8 @@ export default function App() {
     );
     showToast({
       type: 'info',
-      message: deleteTasksWithColumn
-        ? `Quadro "${deletedCol?.title || 'Quadro'}" excluído permanentemente.`
+      message: shouldDeleteCards
+        ? `Quadro "${deletedCol?.title || 'Quadro'}" e seus cards excluídos permanentemente.`
         : `Quadro "${deletedCol?.title || 'Quadro'}" excluído. Tarefas transferidas para "${fallbackCol?.title || 'outro quadro'}".`,
     });
   };
@@ -3763,30 +3799,49 @@ export default function App() {
       title: `${origCol.title} (Cópia)`,
       isCompletedColumn: false,
       isArchived: false,
+      duplicatedFromColumnId: origCol.id,
     };
 
     const nextColsRaw = [...cols];
     nextColsRaw.splice(origIdx + 1, 0, newCol);
     const updatedColumns = nextColsRaw.map((c, idx) => ({ ...c, order: idx }));
 
+    const deletedTaskSet = new Set(getDeletedTaskIds());
     const clonedTasks: Task[] = includeCards
       ? tasks
-          .filter((t) => t.projectId === activeProject.id && t.columnId === columnId && !t.isArchived)
+          .filter(
+            (t) =>
+              t.projectId === activeProject.id &&
+              t.columnId === columnId &&
+              !t.isArchived &&
+              !t.isInStock &&
+              !deletedTaskSet.has(t.id)
+          )
           .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
           .map((t, idx) =>
             buildClonedTask(t, activeProject.id, newColId, idx, true, activeProject.workspaceId)
           )
       : [];
 
+    const dupBaseTs = Math.max(
+      Date.parse(activeProject.updatedAt || '') || 0,
+      Date.parse(activeProject.createdAt || '') || 0
+    );
+    const dupUpdatedAt = new Date(Math.max(Date.now(), dupBaseTs + 1)).toISOString();
+
     // Persiste colunas + cards clonados de forma atômica (localStorage imediato -> servidor -> Supabase sequencial)
     StorageService.duplicateColumnWithTasksAsync(activeProject.id, updatedColumns, clonedTasks);
 
+    remoteSyncSkipRef.current.projects = true;
     setProjects((prev) =>
-      prev.map((p) => (p.id === activeProject.id ? { ...p, columns: updatedColumns } : p))
+      prev.map((p) =>
+        p.id === activeProject.id ? { ...p, columns: updatedColumns, updatedAt: dupUpdatedAt } : p
+      )
     );
 
     if (includeCards) {
       if (clonedTasks.length > 0) {
+        remoteSyncSkipRef.current.tasks = true;
         setTasks((prev) => [...clonedTasks, ...prev]);
       }
 
@@ -4062,20 +4117,45 @@ export default function App() {
       };
     });
 
+    const targetWorkspace =
+      workspaces.find((w) => w.id === origProj.workspaceId) || currentWorkspace;
+    const mergedMemberIds = Array.from(
+      new Set([
+        ...(origProj.memberIds || []),
+        ...workspaceMembers.map((m) => m.id),
+      ])
+    );
+
     const newProj: Project = {
       ...origProj,
       id: newProjId,
+      tenantId:
+        origProj.tenantId ||
+        targetWorkspace?.tenantId ||
+        targetWorkspace?.companyId ||
+        currentUser.tenantId ||
+        currentUser.companyId ||
+        undefined,
+      workspaceId: origProj.workspaceId || currentWorkspace.id,
       name: `${origProj.name} (Cópia)`,
       columns: clonedColumns,
-      memberIds: [...(origProj.memberIds || [])],
+      memberIds: mergedMemberIds,
       isArchived: false,
       createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
+    const deletedTaskSet = new Set(getDeletedTaskIds());
     const activeFirstColId = clonedColumns.find((c) => !c.isArchived)?.id || clonedColumns[0]?.id || 'col-1';
     const clonedTasks: Task[] = includeCards
       ? tasks
-          .filter((t) => t.projectId === origProj.id && !t.isArchived)
+          .filter(
+            (t) =>
+              t.projectId === origProj.id &&
+              !t.isArchived &&
+              !t.isInStock &&
+              !deletedTaskSet.has(t.id)
+          )
           .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
           .map((t, idx) =>
             buildClonedTask(
@@ -4084,7 +4164,7 @@ export default function App() {
               colIdMap.get(t.columnId) || activeFirstColId,
               idx,
               false,
-              origProj.workspaceId
+              newProj.workspaceId
             )
           )
       : [];
@@ -4092,11 +4172,13 @@ export default function App() {
     // Persiste quadro + cards clonados de forma atômica (localStorage imediato -> servidor -> Supabase sequencial)
     StorageService.duplicateProjectWithTasksAsync(newProj, clonedTasks);
 
+    remoteSyncSkipRef.current.projects = true;
     setProjects((prev) => [...prev, newProj]);
     if (origProj.workspaceId === currentWorkspace.id) {
       setSelectedProjectId(newProjId);
     }
     if (clonedTasks.length > 0) {
+      remoteSyncSkipRef.current.tasks = true;
       setTasks((prev) => [...clonedTasks, ...prev]);
     }
 

@@ -133,6 +133,7 @@ class RealtimeServiceImpl {
   private isInitialized = false;
   private lifecycleCleanups: Array<() => void> = [];
   private recentPgSignatures: Map<string, number> = new Map();
+  private lastMissingProjectHealAt = 0;
 
   constructor() {
     this.clientId = `client_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
@@ -533,23 +534,14 @@ class RealtimeServiceImpl {
       const curWsId = this.activeWorkspaceId || StorageService.getCurrentWorkspace()?.id;
       const curProjId = this.activeProjectId;
 
-      // 1. Prioriza o quadro ativo na tela para atualização instantânea ao retornar do background (iOS/Android)
-      if (curWsId && curProjId) {
-        const activeBoardTasks = await StorageService.fetchTasksCloud(curWsId, curProjId);
-        if (activeBoardTasks.success && Array.isArray(activeBoardTasks.tasks)) {
-          this.notifyEntityListeners('tasks', activeBoardTasks.tasks, { action: 'cloud_resync' });
-        }
-      }
-
-      const wsRes = await StorageService.fetchWorkspacesCloud();
-      if (wsRes.success && Array.isArray(wsRes.workspaces) && wsRes.workspaces.length > 0) {
-        this.notifyEntityListeners('workspaces', wsRes.workspaces, { action: 'cloud_resync' });
-      }
-
+      // 1. Prioriza o quadro/projetos do workspace ANTES dos cards para evitar que cards recém-criados/duplicados
+      // fiquem ocultos por coluna ou quadro ainda não sincronizados no dispositivo remoto
       if (curWsId) {
-        // 2. Convergência completa do workspace ativo (quadros, cards e registros de estoque)
-        const [projRes, taskRes, stockLogRes] = await Promise.all([
+        const [projRes, activeBoardTasks, taskRes, stockLogRes] = await Promise.all([
           StorageService.fetchProjectsCloud(curWsId),
+          curProjId
+            ? StorageService.fetchTasksCloud(curWsId, curProjId)
+            : Promise.resolve({ success: false, tasks: [], fromCloud: false }),
           StorageService.fetchTasksCloud(curWsId),
           StorageService.fetchStockWithdrawalsCloud(curWsId),
         ]);
@@ -558,12 +550,19 @@ class RealtimeServiceImpl {
         }
         if (taskRes.success && Array.isArray(taskRes.tasks)) {
           this.notifyEntityListeners('tasks', taskRes.tasks, { action: 'cloud_resync' });
+        } else if (activeBoardTasks.success && Array.isArray(activeBoardTasks.tasks)) {
+          this.notifyEntityListeners('tasks', activeBoardTasks.tasks, { action: 'cloud_resync' });
         }
         if (stockLogRes.success && Array.isArray(stockLogRes.records)) {
           this.notifyEntityListeners('stock_withdrawals', stockLogRes.records, {
             action: 'cloud_resync',
           });
         }
+      }
+
+      const wsRes = await StorageService.fetchWorkspacesCloud();
+      if (wsRes.success && Array.isArray(wsRes.workspaces) && wsRes.workspaces.length > 0) {
+        this.notifyEntityListeners('workspaces', wsRes.workspaces, { action: 'cloud_resync' });
       }
 
       const [clientsRes, usersRes] = await Promise.all([
@@ -1152,8 +1151,71 @@ class RealtimeServiceImpl {
         action: eventType === 'DELETE' ? 'delete_task' : 'supabase_db_sync',
         targetId: rowId,
       });
+
+      // Se um card remoto chegou antes do quadro/coluna correspondente (criação ou duplicação),
+      // dispara auto-recuperação imediata dos projetos do workspace para exibir o card sem atraso
+      if (eventType !== 'DELETE' && rowData.project_id) {
+        this.ensureProjectForIncomingTasks([
+          {
+            workspaceId: String(rowData.workspace_id || this.activeWorkspaceId || ''),
+            projectId: String(rowData.project_id),
+            columnId: rowData.column_id ? String(rowData.column_id) : undefined,
+          },
+        ]);
+      }
     } catch (e) {
       console.warn('Erro ao processar alteração postgres_changes (tasks/cards):', e);
+    }
+  }
+
+  /**
+   * Auto-cura de visibilidade: caso cards recebidos em tempo real pertençam a um quadro ou coluna
+   * recém-criado/duplicado que ainda não chegou no cache local, busca imediatamente os quadros
+   * do workspace na nuvem/servidor para torná-los visíveis a todos os usuários.
+   */
+  private ensureProjectForIncomingTasks(
+    incomingTasks: Array<{ workspaceId?: string; projectId?: string; columnId?: string; isArchived?: boolean }>
+  ) {
+    if (!Array.isArray(incomingTasks) || incomingTasks.length === 0) return;
+    const now = Date.now();
+    if (now - this.lastMissingProjectHealAt < 1200) return;
+
+    const localProjects = StorageService.getProjects();
+    const projectMap = new Map<string, any>();
+    localProjects.forEach((p: any) => {
+      if (p?.id) projectMap.set(p.id, p);
+    });
+
+    let missingWsId: string | null = null;
+    for (const t of incomingTasks) {
+      if (!t || !t.projectId || t.isArchived) continue;
+      const proj = projectMap.get(t.projectId);
+      if (!proj) {
+        missingWsId = t.workspaceId || this.activeWorkspaceId || null;
+        break;
+      }
+      if (t.columnId && Array.isArray(proj.columns) && proj.columns.length > 0) {
+        const hasCol = proj.columns.some((c: any) => c && c.id === t.columnId);
+        if (!hasCol) {
+          missingWsId = t.workspaceId || proj.workspaceId || this.activeWorkspaceId || null;
+          break;
+        }
+      }
+    }
+
+    if (!missingWsId) return;
+    this.lastMissingProjectHealAt = now;
+
+    if (SupabaseService.isConfigured()) {
+      StorageService.fetchProjectsCloud(missingWsId)
+        .then((res) => {
+          if (res.success && Array.isArray(res.projects) && res.projects.length > 0) {
+            this.notifyEntityListeners('projects', res.projects, { action: 'cloud_resync' });
+          }
+        })
+        .catch(() => {});
+    } else if (isServerApiAvailable()) {
+      this.fetchServerState(true).catch(() => {});
     }
   }
 
@@ -1378,7 +1440,18 @@ class RealtimeServiceImpl {
       // Propaga tombstones ANTES de notificar entidades para que exclusões reflitam imediatamente
       this.applyServerTombstones(msg.payload as Record<string, any>);
 
-      Object.entries(msg.payload).forEach(([entity, data]) => {
+      // Garante ordem determinística: workspaces -> projects -> demais entidades (incluindo tasks)
+      const entityOrder: Record<string, number> = {
+        workspaces: 0,
+        users: 1,
+        projects: 2,
+        tasks: 3,
+      };
+      const orderedEntries = Object.entries(msg.payload).sort(
+        ([a], [b]) => (entityOrder[a] ?? 10) - (entityOrder[b] ?? 10)
+      );
+
+      orderedEntries.forEach(([entity, data]) => {
         if (
           entity === 'lastResetAt' ||
           entity === 'version' ||
@@ -1402,6 +1475,9 @@ class RealtimeServiceImpl {
 
     if (msg.type === 'SYNC_UPDATE' && msg.entity && msg.payload !== undefined) {
       this.notifyEntityListeners(msg.entity, msg.payload, msg.actionMeta);
+      if (msg.entity === 'tasks' && Array.isArray(msg.payload)) {
+        this.ensureProjectForIncomingTasks(msg.payload);
+      }
     }
   }
 
@@ -1835,7 +1911,16 @@ class RealtimeServiceImpl {
           this.applyServerTombstones(data);
 
           const syncAction = 'http_sync';
-          Object.entries(data).forEach(([entity, val]) => {
+          const entityOrder: Record<string, number> = {
+            workspaces: 0,
+            users: 1,
+            projects: 2,
+            tasks: 3,
+          };
+          const orderedEntries = Object.entries(data).sort(
+            ([a], [b]) => (entityOrder[a] ?? 10) - (entityOrder[b] ?? 10)
+          );
+          orderedEntries.forEach(([entity, val]) => {
             if (
               entity === 'lastResetAt' ||
               entity === 'version' ||
@@ -1928,6 +2013,55 @@ class RealtimeServiceImpl {
       if (this.pendingSupabaseBroadcasts.length < 25) {
         this.pendingSupabaseBroadcasts.push(message);
       }
+    }
+  }
+
+  /**
+   * Envia lotes de cards em pacotes compactos (<= 24KB por mensagem) para impedir que o
+   * Supabase Realtime Broadcast descarte silenciosamente payloads grandes ao criar ou duplicar quadros.
+   */
+  public broadcastTasksChunked(tasks: any[], actionMeta?: SyncMessage['actionMeta']) {
+    if (!Array.isArray(tasks) || tasks.length === 0) return;
+
+    const MAX_CHUNK_BYTES = 24000;
+    const compactTaskForBroadcast = (task: any): any => {
+      try {
+        if (JSON.stringify(task).length <= MAX_CHUNK_BYTES) return task;
+      } catch {}
+      // Se um único card possui anexos data:URL muito grandes, remove apenas a URL inline no broadcast
+      // (o card completo continua gravado no Supabase e é reidratado normalmente).
+      const safeAttachments = Array.isArray(task?.attachments)
+        ? task.attachments.map((att: any) =>
+            att && typeof att.url === 'string' && att.url.startsWith('data:') && att.url.length > 4000
+              ? { ...att, url: '' }
+              : att
+          )
+        : [];
+      return { ...task, attachments: safeAttachments };
+    };
+
+    let currentChunk: any[] = [];
+    let currentBytes = 2;
+
+    for (const rawTask of tasks) {
+      if (!rawTask) continue;
+      const safeTask = compactTaskForBroadcast(rawTask);
+      let itemBytes = 512;
+      try {
+        itemBytes = JSON.stringify(safeTask).length + 2;
+      } catch {}
+
+      if (currentChunk.length > 0 && currentBytes + itemBytes > MAX_CHUNK_BYTES) {
+        this.broadcast('tasks', currentChunk, actionMeta);
+        currentChunk = [];
+        currentBytes = 2;
+      }
+      currentChunk.push(safeTask);
+      currentBytes += itemBytes;
+    }
+
+    if (currentChunk.length > 0) {
+      this.broadcast('tasks', currentChunk, actionMeta);
     }
   }
 

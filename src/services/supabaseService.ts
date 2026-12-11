@@ -907,6 +907,7 @@ export class SupabaseService {
         member_ids: Array.isArray(project.memberIds) ? project.memberIds : [],
         is_archived: Boolean(project.isArchived),
         created_at: project.createdAt || new Date().toISOString(),
+        updated_at: project.updatedAt || project.createdAt || new Date().toISOString(),
         ...(resolvedTenantId ? { tenant_id: resolvedTenantId, company_id: resolvedTenantId } : {}),
       };
 
@@ -1687,6 +1688,9 @@ export class SupabaseService {
       'completed_at',
       'order_index',
       'activities',
+      'version',
+      'tenant_id',
+      'company_id',
     ];
 
     for (let attempt = 0; attempt < optionalCols.length + 2; attempt++) {
@@ -1788,7 +1792,7 @@ export class SupabaseService {
     };
   }
 
-  static mapTaskToRow(task: Partial<Task>): any {
+  static mapTaskToRow(task: Partial<Task>, tenantId?: string): any {
     const row: any = {};
     if (task.id !== undefined) row.id = task.id;
     if (task.workspaceId !== undefined) row.workspace_id = task.workspaceId;
@@ -1819,6 +1823,7 @@ export class SupabaseService {
     if (task.frameColor !== undefined) row.frame_color = task.frameColor;
     if (task.createdAt !== undefined) row.created_at = task.createdAt;
     if (typeof task.version === 'number') row.version = task.version;
+    if (tenantId) row.tenant_id = tenantId;
     row.updated_at = task.updatedAt || new Date().toISOString();
     return row;
   }
@@ -1909,7 +1914,12 @@ export class SupabaseService {
     }
 
     try {
-      const row = this.mapTaskToRow(task);
+      const resolvedTenantId =
+        fallbackProject?.tenantId ||
+        fallbackWorkspace?.tenantId ||
+        fallbackWorkspace?.companyId ||
+        undefined;
+      const row = this.mapTaskToRow(task, resolvedTenantId);
 
       // Upsert resiliente na tabela 'cards'
       let { data, error } = await this.safeUpsertCards('cards', [row], true);
@@ -1950,62 +1960,92 @@ export class SupabaseService {
   }
 
   /**
-   * Criar lote de tarefas em uma única operação atômica no Supabase
+   * Criar lote de tarefas em lotes compactos (chunking) no Supabase
    * (usado ao duplicar quadros ou colunas com todos os cards).
-   * Inclui auto-recuperação de FK caso o projeto pai ainda não exista no banco.
+   * Inclui auto-recuperação de FK com workspace pai e fallback individual por card.
    */
   static async createTasksBatch(
     tasks: Task[],
-    fallbackProject?: Project
-  ): Promise<{ success: boolean; tasks: Task[]; error?: string }> {
+    fallbackProject?: Project,
+    fallbackWorkspace?: Workspace
+  ): Promise<{ success: boolean; tasks: Task[]; failedTasks?: Task[]; error?: string }> {
     if (!Array.isArray(tasks) || tasks.length === 0) {
-      return { success: true, tasks: [] };
+      return { success: true, tasks: [], failedTasks: [] };
     }
 
     const client = this.getClient();
     if (!client) {
-      return { success: false, tasks: [], error: 'Supabase não está configurado.' };
+      return { success: false, tasks: [], failedTasks: tasks, error: 'Supabase não está configurado.' };
     }
 
     try {
-      const rows = tasks.map((t) => this.mapTaskToRow(t));
-      let { error } = await this.safeUpsertCards('cards', rows, false);
+      const resolvedTenantId =
+        fallbackProject?.tenantId ||
+        fallbackWorkspace?.tenantId ||
+        fallbackWorkspace?.companyId ||
+        undefined;
 
-      // Se houve erro de Foreign Key (23503), garante que o projeto pai existe no Supabase e tenta novamente
-      if (
-        error &&
-        fallbackProject &&
-        (error.code === '23503' || String(error.message || '').toLowerCase().includes('foreign key'))
-      ) {
-        await this.createProject(fallbackProject);
-        const retryRes = await this.safeUpsertCards('cards', rows, false);
-        error = retryRes.error;
-      }
-
-      if (error && (error.code === '42P01' || error.message?.includes('does not exist'))) {
-        const fallback = await this.safeUpsertCards('tasks', rows, false);
-        error = fallback.error;
-      } else if (!error) {
-        // Espelha silenciosamente para 'tasks'
-        this.safeUpsertCards('tasks', rows, false).catch(() => {});
-      }
-
-      if (!error) {
-        return { success: true, tasks };
-      }
-
-      console.warn('[Supabase CRUD] Lote falhou, tentando persistência individual:', error.message);
+      const chunkSize = 10;
       const saved: Task[] = [];
-      for (const task of tasks) {
-        const res = await this.createTask(task).catch(() => ({ success: false, task: undefined }));
-        if (res.success && res.task) {
-          saved.push(res.task);
+      const failed: Task[] = [];
+      let lastErrorMsg: string | undefined;
+      let ensuredProjectOnce = false;
+
+      for (let i = 0; i < tasks.length; i += chunkSize) {
+        const chunk = tasks.slice(i, i + chunkSize);
+        const rows = chunk.map((t) => this.mapTaskToRow(t, resolvedTenantId));
+        let { error } = await this.safeUpsertCards('cards', rows, false);
+
+        // Se houve erro de Foreign Key (23503), garante que o projeto + workspace pai existem no Supabase e tenta novamente
+        if (
+          error &&
+          fallbackProject &&
+          !ensuredProjectOnce &&
+          (error.code === '23503' || String(error.message || '').toLowerCase().includes('foreign key'))
+        ) {
+          ensuredProjectOnce = true;
+          await this.createProject(fallbackProject, fallbackWorkspace).catch(() => {});
+          const retryRes = await this.safeUpsertCards('cards', rows, false);
+          error = retryRes.error;
+        }
+
+        if (error && (error.code === '42P01' || error.message?.includes('does not exist'))) {
+          const fallback = await this.safeUpsertCards('tasks', rows, false);
+          error = fallback.error;
+        } else if (!error) {
+          // Espelha silenciosamente para 'tasks'
+          this.safeUpsertCards('tasks', rows, false).catch(() => {});
+        }
+
+        if (!error) {
+          saved.push(...chunk);
+          continue;
+        }
+
+        lastErrorMsg = error.message;
+        console.warn('[Supabase CRUD] Lote falhou, tentando persistência individual:', error.message);
+        for (const task of chunk) {
+          const res = await this.createTask(task, fallbackProject, fallbackWorkspace).catch(() => ({
+            success: false,
+            task: undefined,
+          }));
+          if (res.success && res.task) {
+            saved.push(res.task);
+          } else {
+            failed.push(task);
+          }
         }
       }
-      return { success: saved.length > 0, tasks: saved, error: saved.length === tasks.length ? undefined : error.message };
+
+      return {
+        success: failed.length === 0 && saved.length > 0,
+        tasks: saved,
+        failedTasks: failed,
+        error: failed.length === 0 ? undefined : lastErrorMsg,
+      };
     } catch (err: any) {
       console.error('[Supabase CRUD] Exceção ao criar lote de tarefas:', err);
-      return { success: false, tasks: [], error: err.message };
+      return { success: false, tasks: [], failedTasks: tasks, error: err.message };
     }
   }
 
@@ -2399,6 +2439,29 @@ export class SupabaseService {
       return { success: true };
     } catch (err: any) {
       console.error('[Supabase CRUD] Exceção ao excluir tarefas em lote:', err);
+      return { success: false, error: err.message };
+    }
+  }
+
+  /**
+   * Apagar todas as tarefas pertencentes a uma coluna/quadro específico no Supabase
+   */
+  static async deleteTasksByColumn(
+    projectId: string,
+    columnId: string
+  ): Promise<{ success: boolean; error?: string }> {
+    const client = this.getClient();
+    if (!client) return { success: false, error: 'Supabase não está configurado.' };
+    if (!projectId || !columnId) return { success: true };
+
+    try {
+      await Promise.allSettled([
+        client.from('cards').delete().eq('project_id', projectId).eq('column_id', columnId),
+        client.from('tasks').delete().eq('project_id', projectId).eq('column_id', columnId),
+      ]);
+      return { success: true };
+    } catch (err: any) {
+      console.error('[Supabase CRUD] Exceção ao excluir tarefas por coluna:', err);
       return { success: false, error: err.message };
     }
   }

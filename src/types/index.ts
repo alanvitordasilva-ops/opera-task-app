@@ -415,6 +415,7 @@ export interface BoardColumn {
   isCompletedColumn?: boolean;
   isArchived?: boolean;
   archivedAt?: string;
+  duplicatedFromColumnId?: string;
 }
 
 export interface Tag {
